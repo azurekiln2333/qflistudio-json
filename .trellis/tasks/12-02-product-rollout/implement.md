@@ -7,6 +7,8 @@
 - [ ] Pi p2: restore Trellis 0.6.17 integration and JSON spec indexes.
 - [ ] Pi p3: implement OHOS HAP/APP producer, manifest and PR workflow coverage.
 - [ ] Pi p4: review and correct UI/localization copy with explicit evidence.
+- [ ] Pi p4: rewrite three user README documents in the detached README worktree.
+- [ ] Lead: cherry-pick each documentation commit and update README policy.
 - [ ] Pi p5: independent source review and branch/PR inventory.
 - [ ] Lead: commit/push each coherent change, open PR and inspect every CI job.
 - [ ] Fix cloud failures until PR checks all succeed, merge and retire branch.
