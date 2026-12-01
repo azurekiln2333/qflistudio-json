@@ -1,0 +1,2 @@
+{"file":".trellis/spec/cloud-only.md","reason":"Local/cloud boundary and exact package evidence"}
+{"file":".trellis/spec/json-offline.md","reason":"Preserve JSON product behavior and offline contracts"}
