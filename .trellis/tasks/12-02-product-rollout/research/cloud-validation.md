@@ -36,3 +36,28 @@ Each document was committed separately. Developer content was preserved in
 then linked the canonical spec and implementations. The final development blob
 is `2044ee6ba8cc904265693c13ba64dd7eae49f5e0`, identical to the owner's
 source commit `a58e1b22641961a0cde524b68627c9059a5156f4`.
+
+## Accepted PR and branch retirement
+
+PR #1 at `bba056838921a74714d70c6a1013f99597102bfb` passed
+[run 46830756130](https://github.com/azurekiln2333/qflistudio-json/actions/runs/46830756130),
+attempt 1. Verify job `143289166833` passed 24 packaging regressions and 124
+Flutter tests. Windows, Linux, macOS, iOS, Android, OHOS and the all-six gate
+succeeded. The publication job was skipped on the PR.
+
+OHOS job `143290325239` ran Hvigor `assembleApp` through the pinned Flutter
+driver. It exported the embedded entry HAP, checked native contents and staged
+the pair. The all-six job accepted both unsigned files.
+
+| File | SHA-256 |
+| --- | --- |
+| `qflistudio-json-ohos-arm64-unsigned.hap` | `72e22050d91e4870cb14e855d7c2f44c2ce33cbf9bd9e8d3f04e678e07a9c730` |
+| `qflistudio-json-ohos-arm64-unsigned.app` | `6bcaae4f057353888bab62ca70bfd3bb6abe89d1a5f84b64abdd2c936ab90164` |
+
+GitHub merged the PR as `d104b913d632d7fedf102ec09d6b44f349000be5`.
+The merge also contains the requested Claude Code rule in
+`2261a494c271cb20df4c118c8b492cd8d73d06a5`, which passed main run
+`46819881813`. The primary worktree fast-forwarded to the merge. The remote
+and local rollout branches were retired. GitHub listed only main and zero open
+PRs. Both detached worktrees (README and Claude rules) and both temporary
+directories (Trellis restoration and PR review) were preserved in ARecyclerBin.
