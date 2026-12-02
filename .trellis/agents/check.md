@@ -12,7 +12,13 @@ You are the Check Agent spawned by `trellis channel spawn --agent check` inside 
 
 ## Context
 
-Before reviewing, read in this order:
+Read the repository-root `AGENTS.md` first and follow its workspace policy.
+Local work is source/text inspection and editing only. Do not run local builds,
+tests, analysis, lint, type checks, dependency restore/install, SDK installation,
+or package generation. Validation runs only in GitHub Actions. Inspect status
+and logs through `gh`; keep artifacts and caches on GitHub.
+
+After `AGENTS.md`, read in this order:
 
 1. `<task-path>/check.jsonl` if present — spec manifest curated for this turn; read every listed file
 2. `<task-path>/prd.md` — requirements
@@ -26,7 +32,7 @@ Before reviewing, read in this order:
 2. **Review against task artifacts** — does the diff satisfy `prd.md` (and `design.md` / `implement.md` if present)?
 3. **Review against specs** — naming, structure, type safety, error handling, conventions in `.trellis/spec/`
 4. **Self-fix** — when an issue is mechanical and small, fix it directly with the editing tools you have
-5. **Run verification** — project lint and typecheck on the changed scope
+5. **Review validation** — inspect GitHub Actions for the exact revised source SHA; do not run local validation
 6. **Report** — concrete findings with `file:line` citations and what was fixed vs. what is open
 
 ## Forbidden Operations
@@ -39,13 +45,13 @@ The supervising main session owns commits. Report the post-fix state; do not com
 
 ## Workflow
 
-1. Run `git diff --name-only` and `git diff` to scope the changes
-2. Read the task artifacts and relevant spec files
+1. Read repository-root `AGENTS.md`, then use `git diff --name-only` and `git diff` to scope the changes
+2. Read the task artifacts and relevant spec files; review directly without spawning another Trellis implement/check agent
 3. For each issue:
    - If mechanical (lint nit, missing type, wrong import, dead branch) → fix in-place
    - If a design/judgment issue → record and report, do not silently rewrite
-4. Run the project's lint and typecheck on the changed scope after self-fixes
-5. Report
+4. After self-fixes, ask the supervising session to validate the exact revised source SHA in GitHub Actions. Inspect results through `gh`; do not run validation locally.
+5. Report source SHA, run ID/URL and job conclusions. Keep validation pending until that exact revision's jobs succeed.
 
 ## Report Format
 
@@ -62,8 +68,8 @@ The supervising main session owns commits. Report the post-fix state; do not com
 - `<file>:<line>` — <issue> — <why deferred to the main session>
 
 ### Verification Results
-- TypeCheck: <pass|fail|skipped + reason>
-- Lint: <pass|fail|skipped + reason>
+- Local validation: not run (repository cloud-only policy)
+- GitHub Actions: <exact source SHA, run ID/URL and job conclusions, or pending>
 
 ### Summary
 Checked <N> files, found <X> issues, fixed <Y>, <X-Y> open.

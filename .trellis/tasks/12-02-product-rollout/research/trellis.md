@@ -57,3 +57,24 @@ pending. Preserve all concurrent workflow/packaging edits and local caches. The
 pre-existing restoration archives stay in
 `E:\MyNewProjects\Temp\qflistudio-json-trellis-restore-20261202`; no new
 worktree or temporary file was created for this review.
+
+## Channel-card policy customization
+
+- Support commit `5275b1a` restored the channel cards from reference
+  `b0cd70cc0a6a08c437032249c9b1980d25a6b089`. Their original blobs are
+  `6c1bf137e153b79d548dd00fdece11329d8e4ad1` (check) and
+  `3262f790e75eb4e102b307fef6f763efc212de02` (implement).
+- The lead approved JSON policy customization after p5's source review. Both
+  cards now require repository `AGENTS.md` first, prohibit local validation,
+  inspect GitHub Actions through `gh`, and report exact-source SHA/run/job
+  evidence or pending. Direct role execution and supervising-lead commit
+  ownership remain explicit. The restored Python scripts are unchanged.
+- The workflow's `python-syntax` command compiles only `tool/ci` and
+  `.github/actions/setup-ohos`. It omits `.trellis/scripts` and `.codex/hooks`.
+  Extending those cloud compileall inputs closes a concrete syntax-coverage
+  gap; it does not validate hook registration or runtime behavior. The lead
+  owns workflow edits and cloud validation.
+- Source inspection confirmed that all three Codex hook scripts match the
+  pinned reference blobs. Runtime state and Python bytecode remain ignored,
+  with no tracked bytecode. No hook, local validation, commit or push ran.
+
