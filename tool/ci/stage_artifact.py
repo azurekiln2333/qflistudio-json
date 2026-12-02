@@ -9,6 +9,7 @@ import platform
 import re
 import shutil
 from pathlib import Path
+from ohos_packages import inspect_pair, validate_build_facts, validate_native_evidence
 
 
 def sha256(path: Path) -> str:
@@ -29,6 +30,21 @@ def main() -> None:
         raise SystemExit("cloud-only: artifact staging is restricted to GitHub Actions")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", args.target):
         parser.error("invalid target")
+    ohos_pair = None
+    if args.target == "ohos-arm64":
+        if args.signing != "unsigned":
+            raise SystemExit("OHOS artifact must retain unsigned signing provenance")
+        sources = [Path(item) for item in args.source]
+        ohos_pair = inspect_pair([path for path in sources if path.suffix in (".hap", ".app")])
+        producer = [path for path in sources if path.name == "build-facts.json"]
+        native = [path for path in sources if path.name == "native-verify.json"]
+        if len(producer) != 1 or len(native) != 1:
+            raise SystemExit("OHOS staging requires producer and native verification evidence")
+        validate_build_facts(json.loads(producer[0].read_text(encoding="utf-8")), ohos_pair,
+                             os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
+        verification = json.loads(native[0].read_text(encoding="utf-8"))
+        validate_native_evidence(verification, ohos_pair, os.environ["GITHUB_SHA"],
+                                 os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
     output = Path("build/ci-artifacts") / args.target
     output.mkdir(parents=True, exist_ok=True)
     if any(output.iterdir()):
@@ -62,6 +78,8 @@ def main() -> None:
         "run_attempt": os.environ.get("GITHUB_RUN_ATTEMPT"),
         "run": f"{os.environ.get('GITHUB_SERVER_URL', '')}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}",
     }
+    if ohos_pair is not None:
+        facts["ohos_packages"] = ohos_pair
     (output / "BUILD_INFO.json").write_text(json.dumps(facts, indent=2) + "\n", encoding="utf-8")
     with (output / "SHA256SUMS").open("w", encoding="utf-8", newline="\n") as sums:
         for path in sorted(output.iterdir()):

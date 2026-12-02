@@ -56,7 +56,8 @@ jobs:
         run: |
           set -euo pipefail
           python tool/ci/run_logged.py python-syntax -- python -m compileall -q tool/ci .github/actions/setup-ohos
-          python tool/ci/run_logged.py chinese-docs -- python scripts/ste-lint-zh.py README.md README.zh-TW.md
+          python tool/ci/run_logged.py packaging-tests -- python -m unittest discover -s tool/ci -p 'test_*.py' -v
+          python tool/ci/run_logged.py chinese-docs -- python scripts/ste-lint-zh.py docs/README.zh-CN.md docs/README.zh-TW.md
           python tool/ci/run_logged.py native-prepare -- python tool/ci/native_dependencies.py --target linux --phase prepare
       - name: Run checks in GitHub only
         working-directory: qflistudio
@@ -307,11 +308,11 @@ jobs:
           set -euo pipefail
           test -f tool/ci/native_dependencies.py || { echo 'missing-native-contract: consumer helper absent' >&2; exit 2; }
           python tool/ci/run_logged.py native-prepare -- python tool/ci/native_dependencies.py --target ohos --phase prepare
-      - name: Build unsigned HAP with verified OHOS SDK and no Pub mutation
+      - name: Build unsigned HAP and Hvigor APP with verified SDK and no Pub mutation
         working-directory: qflistudio
         shell: bash
         run: python tool/ci/run_logged.py flutter-build -- python tool/ci/build_ohos.py --app-dir . --output-dir "$RUNNER_TEMP/ohos-package" --api-level "$OHOS_API_LEVEL" --flutter-commit "$OHOS_FLUTTER_COMMIT"
-      - name: Verify HAP native members, lock and provenance before staging
+      - name: Verify HAP and nested APP native members, lock and provenance before staging
         working-directory: qflistudio
         shell: bash
         env:
@@ -319,7 +320,9 @@ jobs:
         run: |
           set -euo pipefail
           test -n "${HAP_PATH:-}" || { echo 'OHOS helper did not export HAP_PATH' >&2; exit 1; }
-          python tool/ci/finish_platform.py --platform ohos --target ohos-arm64 --signing unsigned --package "$HAP_PATH"
+          test -n "${APP_PATH:-}" || { echo 'OHOS helper did not export APP_PATH' >&2; exit 1; }
+          test -n "${OHOS_BUILD_FACTS:-}" || { echo 'OHOS helper did not export OHOS_BUILD_FACTS' >&2; exit 1; }
+          python tool/ci/finish_platform.py --platform ohos --target ohos-arm64 --signing unsigned --package "$HAP_PATH" --package "$APP_PATH" --build-facts "$OHOS_BUILD_FACTS"
       - name: OHOS installer transport (14 days)
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -352,6 +355,7 @@ jobs:
             qflistudio/build/ci-diagnostics/flutter/
             qflistudio/build/ci-intermediates/flutter/
             ${{ runner.temp }}/ohos-package/flutter-build.log
+            ${{ runner.temp }}/ohos-package/hvigor-assemble-app.log
             ${{ runner.temp }}/ohos-package/build-facts.json
           retention-days: 3
           if-no-files-found: warn

@@ -20,6 +20,7 @@ import tarfile
 import zipfile
 from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urljoin, urlparse
+from ohos_packages import app_payload, inspect_hap, inspect_pair
 
 CORE = "8e031313ffc8d531c5a6b4d131f721f35da04c86"
 PLUGIN = "697291a27818612ae9dc53d83d4f99fa5887908e"
@@ -369,8 +370,9 @@ def identities(root, contract_path):
     return contract, records, material, ca
 
 
-def package_members(path):
-    require(path.is_file() and not path.is_symlink(), f"missing-inspectable-package: {path}")
+def package_members(path, package_data=None):
+    require(package_data is not None or path.is_file() and not path.is_symlink(),
+            f"missing-inspectable-package: {path}")
     seen = set()
     def accepted(name):
         normalized = safe_name(name)
@@ -378,8 +380,8 @@ def package_members(path):
         seen.add(normalized)
         require(len(seen) <= 100000, "oversized-package-inventory")
         return normalized
-    if path.suffix.lower() in (".zip", ".apk", ".aab", ".ipa", ".hap"):
-        with zipfile.ZipFile(path) as bundle:
+    if path.suffix.lower() in (".zip", ".apk", ".aab", ".ipa", ".hap", ".app"):
+        with zipfile.ZipFile(io.BytesIO(package_data) if package_data is not None else path) as bundle:
             require(len(bundle.infolist()) <= 100000, "oversized-package-inventory")
             for item in bundle.infolist():
                 name = accepted(item.filename)
@@ -413,11 +415,22 @@ def packaged_fingerprint(actual, expected):
     return len(actual["slices"]) == len(wanted) and all(wanted.get(s["architecture"]) == s for s in actual["slices"])
 
 
-def inspect_package(path, target, records, ca, required, architectures):
+def inspect_package(path, target, records, ca, required, architectures, package_data=None):
+    if path.suffix.lower() == ".app":
+        require(target == "ohos" and package_data is None, "unexpected-app-container")
+        data, nested = app_payload(path)
+        # Reuse every native/CA/fingerprint check against the nested HAP. Its
+        # root member names must not be prefixed or normalized to bypass checks.
+        inspected = inspect_package(Path(nested["member"]), target, records, ca,
+                                    required, architectures, package_data=data)
+        return {"path": path.as_posix(), "bytes": path.stat().st_size,
+                "sha256": file_sha(path), "architectures": inspected["architectures"],
+                "nestedHap": nested, "nestedPackage": inspected}
+    compiled_identity = inspect_hap(package_data if package_data is not None else path) if target == "ohos" else None
     inputs = [f for f in records if f["platform"] == target and "binary" in f]
     native, ca_members, inventory, app_archs = [], [], [], set()
     native_arch_paths = set()
-    for name, size, read in package_members(path):
+    for name, size, read in package_members(path, package_data):
         basename = PurePosixPath(name).name
         is_git = basename == "libqfli_git.so" or bool(re.search(r"/qfli_git\.framework/(?:Versions/[^/]+/)?qfli_git$", name))
         is_ca = name.endswith("/packages/qfli_git/assets/cacert.pem")
@@ -481,11 +494,18 @@ def inspect_package(path, target, records, ca, required, architectures):
         else:
             require({(name, architecture) for name in ("libapp.so", "libflutter.so") for architecture in found} <= native_arch_paths,
                     "missing-or-mismatched-flutter-native-library")
+            if target == "ohos":
+                require({architecture for _, architecture in native_arch_paths} == set(architectures),
+                        "unexpected-ohos-flutter-native-architecture")
     else:
         require(app_archs == set(architectures), "incomplete-desktop-package-architecture-coverage")
         found = app_archs
-    return {"path": path.as_posix(), "bytes": path.stat().st_size, "sha256": file_sha(path),
-            "architectures": sorted(found), "qfliGit": native, "caMembers": ca_members, "nativeInventory": inventory}
+    result = {"path": path.as_posix(), "bytes": len(package_data) if package_data is not None else path.stat().st_size,
+              "sha256": sha(package_data) if package_data is not None else file_sha(path),
+              "architectures": sorted(found), "qfliGit": native, "caMembers": ca_members, "nativeInventory": inventory}
+    if compiled_identity is not None:
+        result["identity"] = compiled_identity
+    return result
 
 
 def run(args, root, output, evidence):
@@ -524,6 +544,8 @@ def run(args, root, output, evidence):
         require(file_sha(archive) == prepared["archive"]["sha256"], "prepared-native-archive-drift")
         packages = [(root / p).resolve(strict=True) for p in args.package]
         require(len(set(packages)) == len(packages), "duplicate-runtime-package")
+        if args.target == "ohos":
+            evidence["ohosPackages"] = inspect_pair(packages)
         results = [inspect_package(path, args.target, records, ca,
                    json.loads(material["native_libs.lock.json"])["requiredExports"], expected_archs) for path in packages]
         require({a for result in results for a in result["architectures"]} == set(expected_archs), "incomplete-target-native-coverage")

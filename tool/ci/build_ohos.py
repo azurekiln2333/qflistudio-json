@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a source-bound unsigned JSON HAP, exclusively on a GitHub runner."""
+"""Build a source-bound unsigned JSON HAP/APP pair on a GitHub runner."""
 import argparse
 from collections import deque
 import hashlib
@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import zipfile
+from ohos_packages import inspect_pair, select_unsigned, validate_build_facts
 
 PINNED_FLUTTER = 'adaf911c35c9136a7d18fc424d714c9ec7724e60'
 PACKAGING_FILTER = {'excludes': ['**/x86_64/*.so']}
@@ -40,6 +41,14 @@ def load_profile(path):
     text = re.sub(tokens, lambda m: m[0] if m[0].startswith('"') else '', text)
     text = re.sub(r',\s*([}\]])', r'\1', text)
     return json.loads(text)
+
+
+def validate_profile(profile):
+    if profile.get('signingConfigs') != [] or any('signingConfig' in p for p in profile['products']):
+        fail('The cloud OHOS profile must contain no signing material or signingConfig selection')
+    product = [p for p in profile['products'] if p['name'] == 'default']
+    if len(product) != 1 or product[0].get('targetSdkVersion') != '26.0.0':
+        fail('The default OHOS product must target numeric SDK version 26.0.0 (API 26)')
 
 
 def inspect_hap(path, facts):
@@ -148,11 +157,7 @@ def main():
 
     profile_path = app / 'ohos/build-profile.json5'
     profile = load_profile(profile_path)['app']
-    if profile.get('signingConfigs', []) or any('signingConfig' in p for p in profile['products']):
-        fail('The cloud OHOS profile must contain no signing material or signingConfig selection')
-    product = [p for p in profile['products'] if p['name'] == 'default']
-    if len(product) != 1 or product[0].get('targetSdkVersion') != '26.0.0':
-        fail('The default OHOS product must target numeric SDK version 26.0.0 (API 26)')
+    validate_profile(profile)
     module_profile_path = app / 'ohos/entry/build-profile.json5'
     module_profile = load_profile(module_profile_path)
     native_filter = module_profile.get('buildOption', {}).get('nativeLib', {}).get('filter')
@@ -193,11 +198,18 @@ def main():
     lock = app / 'pubspec.lock'
     lock_before = sha256(lock)
     roots = [app / 'build/ohos', app / 'ohos/entry/build', app / 'ohos/build']
-    if any(root.is_dir() and any(root.rglob('*.hap')) for root in roots):
-        fail('Pre-existing HAP found; this job requires a fresh package window')
+    if any(root.is_dir() and any(path.is_file() for path in root.rglob('*')
+                               if path.suffix in ('.hap', '.app')) for root in roots):
+        fail('Pre-existing HAP/APP found; this job requires a fresh package window')
     command = [str(flutter), 'build', 'hap', '--release', '--target-platform',
                'ohos-arm64', '--no-pub', '--no-codesign']
+    hvigor = shutil.which('hvigorw')
+    if not hvigor:
+        fail('The verified OHOS SDK did not provide hvigorw on PATH')
+    app_command = [hvigor, '--mode', 'project', '-p', 'product=default',
+                   '-p', 'buildMode=release', 'assembleApp', '--no-daemon']
     log = output / 'flutter-build.log'
+    app_log = output / 'hvigor-assemble-app.log'
     facts = {
         'appCommit': git(app, 'rev-parse', 'HEAD'),
         'coreCommit': core_commit,
@@ -218,9 +230,11 @@ def main():
         'compiledTargetApiValidation': 'not-inspected',
         'hapNativeAbiVerified': False,
         'command': command,
+        'appCommand': app_command,
         'signing': 'unsigned; signing is required before distribution/installation',
         'deviceValidation': 'none',
         'run': f'{os.environ["GITHUB_SERVER_URL"]}/{os.environ["GITHUB_REPOSITORY"]}/actions/runs/{os.environ["GITHUB_RUN_ID"]}',
+        'runId': os.environ['GITHUB_RUN_ID'],
         'runAttempt': os.environ['GITHUB_RUN_ATTEMPT'],
         'packageBuilt': False,
     }
@@ -244,6 +258,34 @@ def main():
         facts['buildExitCode'] = code
         with log.open(encoding='utf-8', errors='replace') as stream:
             print(''.join(deque(stream, maxlen=120)))
+        if code != 0:
+            fail(f'Flutter HAP build exited {code}; see {log}')
+        # Capture the Flutter output before assembleApp, so a later repack cannot
+        # silently substitute a different current HAP.
+        source = select_unsigned(roots, '.hap')
+        hap_before = sha256(source)
+        inspect_hap(source, facts)
+        print('Running on the GitHub runner: ' + ' '.join(app_command), flush=True)
+        with app_log.open('wb') as stream:
+            process = subprocess.Popen(app_command, cwd=app / 'ohos', stdout=stream,
+                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                       start_new_session=True)
+            try:
+                app_code = process.wait(timeout=1200)
+            except subprocess.TimeoutExpired:
+                facts['appTimedOut'] = True
+                os.killpg(process.pid, signal.SIGTERM)
+                try:
+                    process.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+                fail('Hvigor assembleApp exceeded its 20-minute process deadline')
+        facts['appBuildExitCode'] = app_code
+        with app_log.open(encoding='utf-8', errors='replace') as stream:
+            print(''.join(deque(stream, maxlen=120)))
+        if app_code != 0:
+            fail(f'Hvigor assembleApp exited {app_code}; see {app_log}')
         facts['profileSha256After'] = {
             str(path.relative_to(app)): sha256(path)
             for path in (profile_path, module_profile_path)
@@ -253,33 +295,38 @@ def main():
             fail('Build changed the reviewed OHOS product or entry-module profile')
         if facts['nativeInputArchiveSha256After'] != archive_before:
             fail('Build changed the full immutable native input archive')
-        if code != 0:
-            fail(f'Flutter HAP build exited {code}; see {log}')
         if sha256(lock) != lock_before:
             fail('Build changed the enforced pubspec.lock')
-        candidates = sorted({p.resolve() for root in roots if root.is_dir()
-                             for p in root.rglob('*-unsigned.hap') if p.is_file()})
-        if not candidates:
-            fail('Flutter produced no unsigned HAP')
-        identities = {sha256(path) for path in candidates}
-        if len(identities) != 1:
-            fail('Several different unsigned HAPs were produced; refusing an ambiguous package')
-        if any(root.is_dir() and any(root.rglob('*-signed.hap')) for root in roots):
-            fail('Unexpected signed HAP in an unsigned build window')
-        source = candidates[0]
-        inspect_hap(source, facts)
-        print('Emitted HAP native ABIs: ' + ', '.join(facts['hapNativeAbis']), flush=True)
-        print('Emitted module.json app.targetAPIVersion: ' +
-              str(facts['compiledAppMetadata']['targetAPIVersion']), flush=True)
+        source = select_unsigned(roots, '.hap')
+        if sha256(source) != hap_before:
+            fail('Hvigor assembleApp changed the current Flutter unsigned HAP')
+        app_source = select_unsigned(roots, '.app')
+        inspect_pair([source, app_source])
         destination = output / 'qflistudio-json-ohos-arm64-unsigned.hap'
+        app_destination = output / 'qflistudio-json-ohos-arm64-unsigned.app'
         shutil.copyfile(source, destination)
-        hap_hash = sha256(destination)
-        facts.update(packageBuilt=True, hapPath=str(destination), hapSha256=hap_hash,
-                     packageVerification='Exact native ABI and metadata identity only; compiled target API encoding is unverified; native-contract fingerprint verification remains a separate required gate')
-        (output / 'SHA256SUMS').write_text(f'{hap_hash}  {destination.name}\n', encoding='utf-8')
-        append('GITHUB_ENV', [f'HAP_PATH={destination}', f'OHOS_PACKAGE_DIR={output}'])
-        append('GITHUB_OUTPUT', [f'hap-path={destination}', f'package-dir={output}'])
-        print(f'Unsigned HAP ready for the separate native-contract gate: {destination}')
+        shutil.copyfile(app_source, app_destination)
+        pair = inspect_pair([destination, app_destination])
+        facts.update(packageBuilt=True, hapPath=str(destination), hapSha256=pair['hap']['sha256'],
+                     appPath=str(app_destination), appSha256=pair['app']['sha256'], ohosPackages=pair,
+                     packageVerification='Unsigned containers, matching bundle/version and byte-identical nested HAP; compiled target API encoding is unverified; native fingerprint/CA/ABI verification remains a separate required gate')
+        validate_build_facts(facts, pair, facts['appCommit'], facts['runId'], facts['runAttempt'])
+        (output / 'SHA256SUMS').write_text(''.join(
+            f"{pair[kind]['sha256']}  {pair[kind]['name']}\n" for kind in ('hap', 'app')),
+            encoding='utf-8')
+        append('GITHUB_ENV', [f'HAP_PATH={destination}', f'APP_PATH={app_destination}',
+                              f'OHOS_BUILD_FACTS={facts_path}', f'OHOS_PACKAGE_DIR={output}'])
+        append('GITHUB_OUTPUT', [f'hap-path={destination}', f'app-path={app_destination}',
+                                 f'build-facts={facts_path}', f'package-dir={output}'])
+        for kind in ('hap', 'app'):
+            print(f"OHOS {pair[kind]['name']} SHA-256 {pair[kind]['sha256']}", flush=True)
+        if summary := os.environ.get('GITHUB_STEP_SUMMARY'):
+            with Path(summary).open('a', encoding='utf-8') as stream:
+                stream.write('## Unsigned OHOS HAP and APP\n\n')
+                for kind in ('hap', 'app'):
+                    stream.write(f"- `{pair[kind]['name']}`: `{pair[kind]['sha256']}`\n")
+                stream.write('\nThe APP contains the exact current HAP bytes. Native verification follows.\n')
+        print(f'Unsigned HAP and APP ready for the separate native-contract gate: {output}')
     except (Exception, SystemExit) as error:
         facts['error'] = str(error)
         raise
