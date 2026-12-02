@@ -301,3 +301,137 @@ Matching Chinese documents, developer-content preservation and final old-path
 references await the owner's remaining immutable commits. Findings and these
 pending checks were sent to the lead, p3 and p4. This report is ready for the
 lead's serialized commit and is frozen until further review is requested.
+
+## Final immutable README and development source review, 2026-12-02
+
+### Conclusion
+
+The four final document blobs match the owner's immutable source commits and
+their primary-checkout imports. The README parity, old-link and bounded
+PRD 5.4 duplication findings are resolved. No unresolved material source finding
+remains within this document-review scope. This is a source pass, not a cloud
+lint/test/build result or approval to merge.
+
+Primary HEAD at the final readback was
+`288eef03e3e3b7b4651a0ec7da6bba30f8ad6dbc`. The document imports below were
+unchanged in both that commit and the working tree. The lead owns the final
+report commit, push, exact-head PR checks and final-main validation.
+
+### Immutable document identity
+
+For each row, `git rev-parse <source>:<path>`, the imported commit's blob,
+primary HEAD's blob and `git hash-object --path=<path> <path>` agreed. These
+are Git source-blob identities, not package checksums or execution results.
+
+| Document | Owner's final source commit | Primary import commit | Matching Git blob |
+| --- | --- | --- | --- |
+| `README.md` | `aa0a439a2d040c917a5835efc3fd2536b04eaac1` | `ccd90cb0f00e248c9ea7b6b803e74a9f75a2cde5` | `c046647fa032466ba03f1dc1bff7d897ee013243` |
+| `docs/README.zh-CN.md` | `0828bda1f851668d7356c9b202d7447575188606` | `a0b286487883fd66566957ac5e603aa8d02e4b69` | `dc0d00effc95ce4421d0fbc923d2fcaef7467dae` |
+| `docs/README.zh-TW.md` | `bf61b6129f87a3a0ecaea09a59ba921bc77cae00` | `06a6d57babdca8daa37d804a6a8de2b998144f9a` | `7bad0bcc6c4c66a57b864f35967b98af9412f402` |
+| `docs/development.md` | `a58e1b22641961a0cde524b68627c9059a5156f4` | `608a77afe3224cc62904a504dfcd4f9df8e359db` | `2044ee6ba8cc904265693c13ba64dd7eae49f5e0` |
+
+The original development-preservation commit was
+`3dfae17cc04d5f1bb26b8ba9a1c2bbf1ef109694`, imported as
+`302f853d5426d9fdc8d345f5fbe993d73c8b7d43`. The final development commit
+above changes only that document. It does not change product code, canonical
+specs or historical evidence files.
+
+### Three-language user README review
+
+- Read the approved section 5.3 ordinary-user structure and sections 5.1,
+  5.4 and 5.5 language, scope and writing requirements. Each active README
+  contains 61 actual text lines, eight feature bullets, four released-platform
+  rows, five in-app getting-started steps and four unsupported features.
+- All three use the displayed product name `QFLIJson`, the same screenshot,
+  16 local tools, 340 examples and 340 lessons. Their parser, transformation,
+  local Schema subset, workspace and privacy statements agree with the
+  previously reviewed JSON source and pinned-core offline guards.
+- `README.md:13-17` and both Chinese documents at the same lines now give
+  matching first-use explanations for JSON Pointer, JSON Patch, Merge Patch,
+  JSON Lines and JSON Schema. The missing Chinese Pointer definition and
+  unexplained patch/line terms were resolved by the final three imports.
+- The direct prerelease sentence at line 25 and Android/Windows/Linux/macOS
+  list at lines 27-30 match across languages. The earlier iOS/OHOS
+  developer-build row is absent from these user-facing platform lists.
+  No signing, build-command, CI-status or device-acceptance claim was added.
+- The Traditional Chinese version uses the expected Taiwan terms, including
+  `檔案`, `專案`, `範本`, `巢狀`, `匯出`, `字串`, `中斷點偵錯` and `授權條款`.
+  No factual divergence was found in its translated feature or limitation rows.
+
+### Links and old entry points
+
+- Language links at line 2 resolve between the root English README and the two
+  documents under `docs/`. Screenshots at line 8 use the correct root-relative
+  or `../` path. All three line-59 LICENSE targets resolve to the tracked
+  repository LICENSE. Their line-61 developer link resolves to the imported
+  `docs/development.md`.
+- The obsolete root `README.zh-TW.md` was moved by primary import `7490b82`.
+  The obsolete `README.en.md`, whose language switch mislabeled the new root
+  English README and referenced the removed Traditional Chinese root path,
+  was preserved and moved into `docs/development.md` by `302f853`.
+- A targeted Git text search of active README, documentation, workflow and
+  script paths found no remaining reference to `README.en.md`. The remaining
+  `README.zh-CN.md` and `README.zh-TW.md` language links occur inside `docs/`
+  and correctly name their same-directory targets. Curriculum JSON values
+  containing `README.md` are example data, not stale repository links.
+- Development links to `cloud-ci.md` remain inside `docs/`. Source/spec/test
+  and historical-evidence targets use `../`. The `#3-contracts` spec heading
+  and OHOS research `#native-and-offline-boundaries` heading exist. The final
+  project-layout spec-path label is corrected at `docs/development.md:243`.
+
+### Development preservation and PRD 5.4
+
+The final diff preserves original editor/tool/terminal explanations, project
+setup and cloud-only command instructions. It also preserves the dated
+historical host/device results, evidence links, recorded counts and original
+confidence qualifications in English, Simplified Chinese and Traditional
+Chinese. Those historical observations are not relabeled as current package,
+physical-device or signing acceptance.
+
+The exact limits and Schema matrices were the actionable duplication finding,
+not the preserved UI narrative or date-bound observations. The final document
+resolves that finding as follows:
+
+- `docs/development.md:213-220` links parser, numeric, output, CSV, patch,
+  worker and file-read limits to the canonical offline contract and the four
+  actual implementations: `json_workbench.dart`, `json_schema.dart`,
+  `json_runner.dart` and `json_tools.dart`.
+- The corresponding retained Chinese sections at `:353-363` and `:461-471`
+  use the same spec and implementation targets instead of copying numeric
+  tables and Schema keyword lists. The implementation link preserves access
+  to the full keyword/error contract, which the spec does not enumerate.
+- `:222-226` separates current normative offline/permission rules, linked to
+  the spec, from the recorded `HttpOverrides` observation. Its cited
+  2026-10-24 acceptance record reports zero HTTP clients; the linked host test
+  and original OHOS research explain that observation's scope.
+
+No source, spec or evidence rewrite was needed to preserve the removed table
+information. The bounded documentation fix did not alter those authorities.
+
+### Related source follow-ups and validation boundary
+
+The separately reviewed cloud-policy and regression findings are also resolved
+at source level:
+
+- `5f4cf5948fae05491d66ea270af485b0461bb847` makes both channel role cards
+  read AGENTS first, prohibit local validation and require GitHub Actions
+  results for the exact revised SHA. Direct-role and lead-owned commit
+  boundaries remain intact.
+- `66e6c7d86071a781cca3477441bca3922c564090` fixes only the synthetic encrypted
+  APP fixture at `tool/ci/test_packaging.py:232-241`: it reads the outer EOCD's
+  central-directory offset, checks the header, flips the outer flag and
+  retains the exact `encrypted-ohos-member` assertion. Targeting the outer
+  header instead of nested HAP bytes avoids the earlier CRC-error path.
+- `ddd5011` adds restored `.trellis/scripts` and `.codex/hooks` to the existing
+  GitHub Python syntax step. No local compilation was performed by this review.
+
+Exact-final-head cloud lint, regression tests, real HAP/APP/native/staging
+verification and all-six acceptance remain pending the lead's recorded Actions
+results. A pass on an earlier SHA, or this source review, does not complete
+those gates. Final-main checks and branch/worktree retirement remain lead-owned.
+
+READY for the lead's serialized report commit. Only `research/review.md` was
+edited by this final handoff; no Git mutation, local validation, downloads,
+nested agents, document edits or other worker-file edits were performed.
+The reviewer freezes this file after readback. Append cloud evidence only after
+an explicit later request.
