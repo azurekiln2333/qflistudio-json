@@ -15,7 +15,7 @@ Do not run CI helpers locally or fake GITHUB_ACTIONS to bypass their guards.
 | Official Flutter | 3.50.0 at ab2912035e160d9cad6306df307576da6128ebdb |
 | OHOS Flutter | 3.41.10-ohos-1.0.1 at adaf911c35c9136a7d18fc424d714c9ec7724e60 |
 | OHOS tools / API / Node | 26.0.0.821 / 26 / 24.14.1 |
-| Android NDK / CMake | 27.0.12077973 / 3.22.1 |
+| Android NDK / CMake | 28.2.13676358 / 3.22.1 |
 
 These are fixed inputs, not claims about the newest available versions.
 The coordinator approved this core revision for the 2026-11-28 pin wave.
@@ -49,11 +49,18 @@ Release assets must come from the same app commit and run attempt.
 | macOS universal | App tar and DMG | No Developer ID signature or notarization |
 | iOS arm64 | Unsigned IPA | Needs signing/provisioning for stock devices |
 | Android | ABI-specific APKs and universal AAB | Debug certificate, not store signing |
-| OHOS arm64 | Unsigned HAP | Needs appropriate signing for ordinary devices |
+| OHOS arm64 | Unsigned HAP and APP | Needs appropriate signing for ordinary devices |
 
-There are no production signing jobs yet. Missing signing secrets do not currently fail a job.
-Add protected signing workflows before claiming store-ready releases.
+Production signing belongs to the private `qflistudio-release` repository.
+This repository supplies unsigned or debug-signed packages through
+`.github/release-artifacts.json`. JSON has no approved OHOS signing profile.
 No migration run alone proves device installation, mobile FFI execution or historical product acceptance.
+
+The OHOS producer runs Flutter HAP and Hvigor `assembleApp`. The APP must contain
+the exact standalone HAP bytes and the same bundle/version identity. Producer
+facts and native evidence bind both packages to one commit, run ID and attempt.
+Staging and all-six enforce that identity and the artifact checksums. See the
+[unsigned package contract](../.trellis/spec/backend/unsigned-packages.md).
 
 ## Native and intermediate outputs
 
