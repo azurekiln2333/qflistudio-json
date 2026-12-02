@@ -10,10 +10,10 @@ QFLIJson 是面向結構化資料使用者的離線 JSON 編輯器與學習應�
 ## 功能
 
 - 在具備語法醒目提示的編輯器中編輯 JSON，並定位語法錯誤和重複鍵。
-- 使用 JSON Pointer 路徑瀏覽文件中的巢狀值。
+- 使用 JSON Pointer 瀏覽巢狀值。JSON Pointer 是選取文件中某個值的路徑。
 - 格式化、壓縮 JSON，或在保留陣列順序時排序物件鍵。
-- 比較文件，或使用 JSON Patch 和 Merge Patch 套用變更。
-- 轉換 JSON Lines、匯出 CSV，或跳脫和還原字串。
+- 比較文件後可套用 JSON Patch 或 Merge Patch。JSON Patch 是變更清單。Merge Patch 用於合併物件。
+- 轉換 JSON Lines、匯出 CSV，或跳脫和還原字串。JSON Lines 每行包含一個 JSON 值。
 - 使用本機 JSON Schema 的 2020-12 子集驗證文件。JSON Schema 是一組驗證規則。
 - 使用工作區保存多個專案資料夾、開啟檔案和游標位置。
 - 使用 340 條範例和 340 節教學學習 JSON。
