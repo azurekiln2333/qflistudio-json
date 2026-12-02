@@ -1,2 +1,3 @@
 {"file":".trellis/spec/cloud-only.md","reason":"Check cloud-only validation and signing boundaries"}
 {"file":".trellis/spec/json-offline.md","reason":"Review compatibility with existing product contracts"}
+{"file":".trellis/spec/backend/unsigned-packages.md","reason":"Check both package types, nested native identity and exact-run evidence"}

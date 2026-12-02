@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "branch": "main",
+  "android": {
+    "workflow": "app-installers.yml",
+    "artifact": "installer-android-multiabi",
+    "files": ["*.apk"],
+    "applicationId": "com.azurekiln.qfli.json"
+  },
+  "ohos": {
+    "workflow": "app-installers.yml",
+    "artifact": "installer-ohos-arm64",
+    "bundleName": "com.azurekiln.qfli.json",
+    "hap": ["*.hap"],
+    "app": ["*.app"]
+  }
+}

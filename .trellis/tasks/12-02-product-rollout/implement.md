@@ -2,12 +2,14 @@
 
 - [x] Read rules and approved source plan; inspect baseline Git/CI state.
 - [x] Confirm lead model and configure all four Pi panes.
-- [ ] Commit approved collaboration rules and these planning records.
-- [ ] Restore Trellis task runtime, then activate this task.
-- [ ] Pi p2: restore Trellis 0.6.17 integration and JSON spec indexes.
-- [ ] Pi p3: implement OHOS HAP/APP producer, manifest and PR workflow coverage.
-- [ ] Pi p4: review and correct UI/localization copy with explicit evidence.
-- [ ] Pi p5: independent source review and branch/PR inventory.
+- [x] Commit approved collaboration rules and these planning records.
+- [x] Restore Trellis task runtime, then activate this task.
+- [x] Pi p2: restore Trellis 0.6.17 integration and JSON spec indexes.
+- [x] Pi p3: implement OHOS HAP/APP producer, manifest and PR workflow coverage.
+- [x] Pi p4: review and correct UI/localization copy with explicit evidence.
+- [x] Pi p4: rewrite three user README documents in the detached README worktree.
+- [x] Lead: cherry-pick each documentation commit and update README policy.
+- [x] Pi p5: independent source review and branch/PR inventory.
 - [ ] Lead: commit/push each coherent change, open PR and inspect every CI job.
 - [ ] Fix cloud failures until PR checks all succeed, merge and retire branch.
 - [ ] Record evidence, archive task and journal; follow final main CI to success.

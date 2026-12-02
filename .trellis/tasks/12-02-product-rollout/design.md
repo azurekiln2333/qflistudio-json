@@ -18,5 +18,11 @@ retire the branch. Documentation-only preparation may go directly to main.
 The UI reviewer only changes real user-facing defensive wording. Tutorial
 facts and intentional confidence statements retain their meaning.
 
+The approved README extension uses a detached documentation worktree under the
+approved Temp directory. Pi p4 commits each file independently; the lead reviews,
+cherry-picks and pushes each commit into the integration PR. The same PR updates
+Chinese lint paths. All documents use the app display name and user-facing facts;
+developer notes move to docs/development.md. Preserve the worktree in the recycler.
+
 Rollback uses new revert commits through a PR. Never discard another agent's
 work. Preserve temporary files and worktrees in the approved recycler.

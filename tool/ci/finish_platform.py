@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from ohos_packages import inspect_pair, validate_build_facts
 
 
 def call(*args: str) -> None:
@@ -19,6 +20,7 @@ def main() -> None:
     parser.add_argument("--target", required=True)
     parser.add_argument("--signing", required=True)
     parser.add_argument("--package", action="append", default=[])
+    parser.add_argument("--build-facts", type=Path)
     args = parser.parse_args()
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("cloud-only: package finalization requires GitHub Actions")
@@ -34,6 +36,18 @@ def main() -> None:
             raise SystemExit("package manifest platform or runtime payload list is invalid")
         runtime_packages = data["runtime_packages"]
         assets = sorted(manifest.parent.iterdir())
+    if args.platform == "ohos":
+        if args.signing != "unsigned" or args.target != "ohos-arm64":
+            raise SystemExit("OHOS finalization requires the unsigned arm64 target")
+        pair = inspect_pair(runtime_packages)
+        if args.build_facts is None or not args.build_facts.is_file() or args.build_facts.is_symlink():
+            raise SystemExit("missing OHOS producer build facts")
+        facts = json.loads(args.build_facts.read_text(encoding="utf-8"))
+        validate_build_facts(facts, pair, os.environ["GITHUB_SHA"], os.environ["GITHUB_RUN_ID"],
+                             os.environ["GITHUB_RUN_ATTEMPT"])
+        assets.append(args.build_facts)
+    elif args.build_facts is not None:
+        raise SystemExit("producer build facts are accepted only for OHOS")
     if not Path("tool/ci/native_dependencies.py").is_file():
         raise SystemExit("missing-native-contract: native verifier helper is absent")
     # The native consumer normalizes macos-universal to its macos evidence directory.

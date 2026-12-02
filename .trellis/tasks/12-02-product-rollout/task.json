@@ -3,7 +3,7 @@
   "name": "product-rollout",
   "title": "Complete JSON product rollout and unsigned package handoff",
   "description": "Apply approved rollout sections 0, 1 and 2 with PR validation and branch retirement",
-  "status": "planning",
+  "status": "in_progress",
   "dev_type": "fullstack",
   "scope": "json",
   "package": null,

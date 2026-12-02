@@ -110,7 +110,7 @@ def main() -> None:
         f"Cloud packaging evidence for `{commit}`. Core `{CORE_COMMIT}`.\n\n"
         "Six platform packaging/native gates passed in this exact run; no installed-device acceptance is implied.\n\n"
         "Windows installer/ZIP, Linux tar/deb and macOS tar/DMG are unsigned or ad-hoc. "
-        "Android APK/AAB use a debug key. iOS IPA and OHOS HAP are unsigned. "
+        "Android APK/AAB use a debug key. iOS IPA and OHOS HAP/APP are unsigned. "
         "These are not production-signed or app-store releases.\n\n"
         "Native input archives are durable source-input evidence, distinct from 3-day diagnostics. "
         "SHA256SUMS and RELEASE_MANIFEST.json bind all published assets.\n"

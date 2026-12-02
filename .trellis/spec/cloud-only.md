@@ -16,9 +16,13 @@ Do not confuse short-lived workflow artifacts with durable native storage.
 
 ## Signing boundary
 
-Signing material comes from protected GitHub secrets.
+Production signing belongs to the private `qflistudio-release` repository.
+This repository produces unsigned OHOS/iOS packages and debug-signed Android packages.
+Do not add production signing material or production signing steps here.
 The tracked OHOS profile contains no credential or machine path.
 Unsigned output remains evidence. It cannot satisfy an installable release gate.
+The central consumer discovers packages through `.github/release-artifacts.json`.
+See [unsigned package contracts](backend/unsigned-packages.md) for the OHOS pair gate.
 
 ## Dependency boundary
 

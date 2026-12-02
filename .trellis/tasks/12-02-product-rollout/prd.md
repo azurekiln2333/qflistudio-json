@@ -35,6 +35,13 @@ The user has approved task creation, implementation, commits, pushes, PRs and cl
    before deleting branch references. After validation and merge, detach and
    move task worktrees under Temp into ARecyclerBin. Preserve all files and
    report worktrees outside Temp without moving them.
+9. Apply the user-approved section 5 README addition. Publish English README.md,
+   Simplified Chinese docs/README.zh-CN.md and Traditional Chinese
+   docs/README.zh-TW.md with matching 40–100-line user-facing content and the
+   actual displayed application name. Follow the ste-zh skill in 中文-顺 mode.
+   Move developer content without information loss into docs/development.md.
+   Commit each document separately. Move old Chinese README paths and update
+   cloud lint to target both Chinese documents. Record the README rule in AGENTS.
 
 ## Acceptance
 
@@ -47,6 +54,8 @@ The user has approved task creation, implementation, commits, pushes, PRs and cl
 - PR checks pass before merge; all workflow runs for final main SHA succeed.
 - Local and remote branches contain only main; open PR list is empty.
 - Trellis records commits, run IDs, job conclusions and retirement evidence.
+- Three README language paths and individual commits are recorded, with
+  matching user-facing facts, correct links and passing cloud documentation checks.
 
 ## Boundaries
 
