@@ -146,3 +146,158 @@ Initial integration risks were sent to the packaging owner `w6Q:p3` through
 Herdr. Branch/PR inventory and the task-activation boundary were sent to lead
 `w6Q:p1`. Full diff review, new cloud test coverage and final PR/main conclusions
 remain pending the other owners' completed changes.
+
+## Source follow-up, 2026-12-02
+
+### Conclusion and remaining gates
+
+The current packaging diff has no confirmed unresolved source defect after the
+native-evidence strengthening below. This is source-review completion, not an
+APP build, regression-test pass or permission to merge. The lead must obtain a
+successful exact-revision PR run for the new implementation and then successful
+final-main runs. README review remains partial until all four document commits
+are available.
+
+Two actionable integration gates were sent to `w6Q:p1` and `w6Q:p3`:
+
+1. `.github/workflows/app-installers.yml:60` now lints
+   `docs/README.zh-CN.md` and `docs/README.zh-TW.md`. Both paths were absent in
+   the shared checkout during review. Import the owner's relocated documents
+   before pushing this workflow change. Do not restore the old lint paths.
+2. Run `46735396033` is a failed HAP-only baseline run, not APP evidence. Its iOS
+   cancellation leaves all-six blocked. Run the completed implementation through
+   cloud Python regressions, actual Hvigor APP construction, both package/native
+   checks and all-six. Record both package hashes from its logs or step summary.
+
+The owner retains all code changes. The reviewer changed only this report and
+performed no local build, test, analysis, lint, installation or packaging.
+No Git mutation, downloads, core changes or icon changes were made.
+
+### Resolved bytecode finding
+
+Commit `90dfaf8` accidentally tracked 13 generated Python bytecode files during
+Trellis restoration. Commit `0828b433d357ab9096c8a0fb75c28ceab2421833`
+removed the exact paths from the index while preserving their local copies.
+Current `git ls-files '*.pyc' '*__pycache__*'` returns no paths. Current
+`.gitignore:5-6` contains `*.py[cod]` and `__pycache__/`; `git check-ignore`
+recognizes a script-cache path. The historical mistake is resolved, not omitted
+from the restoration record. No further file removal is requested.
+
+### Packaging and regression source assessment
+
+- `tool/ci/build_ohos.py:46-51,200-210,265-320` preserves empty signingConfigs,
+  the fresh HAP/APP window and the pinned default release product. It runs
+  Flutter HAP followed by logged Hvigor `assembleApp --no-daemon`. It checks the
+  current HAP hash, both profile hashes, native archive and enforced Pub lock
+  across the combined build window, then exports both packages and build facts.
+- `tool/ci/ohos_packages.py:36-209` checks candidate ambiguity, unsigned ZIP
+  containers, bounded metadata, unsafe/duplicate/encrypted/link members, single
+  nested HAP, bundle/version identity and exact standalone/nested HAP bytes.
+  `validate_build_facts` also requires the exact Hvigor argument list, both
+  profile paths, valid unchanged hashes and successful integer exit codes.
+- `tool/ci/native_dependencies.py:418-505,547-552` applies the original native
+  fingerprint, CA and architecture checks to the APP's nested HAP. It binds
+  APP and HAP together rather than staging an opaque unverified APP. The new
+  OHOS Flutter-library check rejects an extra architecture.
+- `tool/ci/finish_platform.py:39-60` requires unsigned OHOS arm64, both packages
+  and exact producer facts before invoking native verification and lock guard.
+  The native evidence copied for the installer remains `native-verify.json`.
+- The lead found that the initial stager checked pair/status without validating
+  the native evidence's exact-run header. The owner added
+  `ohos_packages.py:221-246` to require repository, OHOS target, verify phase,
+  verified status, commit, run ID, attempt, both package hashes and full nested
+  native-result equality. Both `stage_artifact.py:43-47` and
+  `all_six_gate.py:28-34` now call that validator. All-six additionally requires
+  installer `native-verify.json` to equal the native artifact's `verify.json`.
+  This finding is resolved at source level; cloud execution remains required.
+- The stronger validators initially outpaced their synthetic fixtures. The
+  reviewer sent the exact missing profile fields, native header and obsolete
+  expected exception to p3. Current `test_packaging.py:117-126,279-374` supplies
+  both profile hashes and native headers, and covers stale commit/run/attempt,
+  repository/target/phase/status, missing native rows, changed nested native
+  evidence and differing installer/native records. The stale fixture finding
+  is resolved in the inspected source.
+- The suite has 17 test methods, using synthetic ZIP/ELF bytes without native
+  compilation or mocked native parsers. It covers unsigned/pair/native failure
+  cases, staging checksums and producer-manifest drift. The PR verify step at
+  `.github/workflows/app-installers.yml:59` explicitly runs unittest discovery.
+  No test result is inferred from reading those methods.
+- `.github/release-artifacts.json:1-18` matches the approved fixed schema and
+  actual artifact/application identities. Android selects APK only, not AAB.
+  `all_six_gate.py:18,50-64` requires both OHOS package suffixes and preserves
+  all six installer plus six native artifact gates. Existing pins remain intact.
+
+The source snapshot was uncommitted over HEAD
+`3789e9596b4a7bc4b137dcbaebd219294d491fa3`. Hashes below are SHA-256 of the
+reviewed working-file bytes, not package hashes or a cloud-validated commit:
+
+| File | SHA-256 |
+| --- | --- |
+| `tool/ci/build_ohos.py` | `db162614699d2166c3910f27457052745b07a117cf3634c352fdf9b1c348bab9` |
+| `tool/ci/ohos_packages.py` | `5cb2f9f1c3e4255924f869ade2e2191252f2acf54d622ea3567bb517e4220a46` |
+| `tool/ci/native_dependencies.py` | `558caa9fe86b608c7d27ffc6b5db8f524dbabc4de0f4a3743caf5642d0830e01` |
+| `tool/ci/finish_platform.py` | `e522619d5ba73efc0311c4d4bb902b6efe2c59814397198cfc8198a6aa5d4406` |
+| `tool/ci/stage_artifact.py` | `74410294fb9c69026d1aebc7d6e0690f67e92b2292b81bc9985393401cc76b8b` |
+| `tool/ci/all_six_gate.py` | `d53dee9b8c89924b1d6857a89c123fab810093f2316a867a7d9142249e55bdbe` |
+| `tool/ci/test_packaging.py` | `c3ac24c3b417b073551e99f260a38d4697435ca53fda806d1aab396b66a49120` |
+| `.github/workflows/app-installers.yml` | `aed1a97011e2790d65e049b2ca4f28b6ff86a2e21e93cf1a07f85bcef2d8f915` |
+| `.github/release-artifacts.json` | `3d11b296a4d6c517cf87cf1ae054685593642ea1684a0633e6253d7361eea72c` |
+
+### Refreshed baseline cloud evidence
+
+Read-only `gh run view`, PR checks, run/job/artifact APIs and job logs now work
+after the coordinator resolved local socket exhaustion. No model-concurrency
+conclusion follows from the earlier ENOBUFS/EADDRINUSE connection errors.
+
+| Run | Source SHA | Conclusion and scope |
+| --- | --- | --- |
+| `46725000995` | `545c5ae4c7ae5cebeed63ab6d99e4339916a73fa` | `success`; main HAP-only baseline |
+| `46728552404` | `fce91f4e64a7fcbc61fe7cc3e8b7d43f6cfe123a` | `success`; PR HAP-only baseline |
+| `46735396033` attempt 1 | `3789e9596b4a7bc4b137dcbaebd219294d491fa3` | `failure`; PR HAP-only baseline |
+
+For run `46735396033`, verification and Windows/Linux/macOS/Android/OHOS
+packaging succeeded. iOS job `143019556432` concluded `cancelled` with API
+`steps=[]`. All-six job `143062500928` failed its prerequisite step: the log
+records `VERIFY_RESULT=success`, `MATRIX_RESULT=abandoned`,
+`OHOS_RESULT=success`. It never reached the package/checksum helper. Publication
+was skipped. The API does not identify the cancellation cause here.
+
+That run's Android transport artifact is ID `15545001219`, size `172759993`,
+digest `sha256:0fa31666dcdcb9109095d8cd8c934781e1b17f7b63d4f632ba81de5c75627213`.
+Its HAP-only OHOS transport is ID `15544991107`, size `45947869`, digest
+`sha256:c9cea14e08aabe682d478ec0b230207feb19fc7b9ab20057cb290f52aaf6e867`.
+These API digests identify outer GitHub transports, not individual HAP/APP bytes.
+The successful OHOS job still names the old HAP-only steps and provides no APP
+acceptance evidence. PR #1 remains open and was `UNSTABLE` at readback.
+
+### English README source review, partial
+
+Reviewed immutable document commit
+`3847b5c0398dade48836a63bb6f2ec216832d3fc` in the owner's detached worktree,
+without editing it. The 62-line English document uses QFLIJson, the 16-tool and
+340-example/340-lesson scope, local Schema subset and valid tracked screenshot
+and license paths. The release API confirms that the named published release
+is a prerelease with Android APKs, Windows installer/ZIP, Linux deb/tar and macOS
+DMG/tar assets. The lead's requested direct prerelease wording and relocation
+of iOS/OHOS developer-build detail remain with the README owner.
+
+No concrete Git/network contradiction was found in the scoped claim that JSON
+processing is local and documents are not sent to a server. This conclusion
+uses the actual core pin, not the sibling checkout's moving HEAD:
+
+- JSON `lib/main.dart:30` sets `isOffline=true`.
+- Core `8e031313ffc8d531c5a6b4d131f721f35da04c86`,
+  `lib/services/studio_profile.dart:127`, defaults `offlineOnly` to `isOffline`.
+- At that core revision, `lib/git/cli_git_backend.dart:53,669-701,728` enforces
+  the offline guard for fetch, push, pull and clone. Native Git enforces it at
+  `lib/git/native_git_backend.dart:399,423,493,628`. Home clone is disabled at
+  `lib/pages/home_page.dart:889`. Local Git availability does not imply remote
+  network permission.
+- JSON OHOS `module.json5` requests only READ_PASTEBOARD; the Android release
+  main manifest declares no INTERNET permission. These declarations support the
+  scoped product statement, not a claim about every desktop subprocess.
+
+Matching Chinese documents, developer-content preservation and final old-path
+references await the owner's remaining immutable commits. Findings and these
+pending checks were sent to the lead, p3 and p4. This report is ready for the
+lead's serialized commit and is frozen until further review is requested.
