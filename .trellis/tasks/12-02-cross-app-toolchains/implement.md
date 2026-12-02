@@ -1,7 +1,9 @@
 # Execution and verification
 
+Contract: Next revision 1 amendment 1 at `a22773e89f6a04bfcb3006342c10da84fd1217cb`. Use [the receipt](research/amendment-1.md) for source identities, ownership and the current runtime-provenance question. Contract pins and green implementation pins are separate inputs.
+
 1. Implement the shared JSON validate/format operation. Reuse the existing workbench parser and match current behavior for duplicate keys, Unicode, malformed UTF-8, number precision, depth, node limits, file limits and exact formatted output.
-2. Implement the real Android driver and the independent extension packaging module. Compare product and extension runtime inputs and ABI payloads. Build and inspect both architectures and run behavioral tests on GitHub.
-3. Integrate the manifest, canonical capabilities, packaging workflow and same-run receipt. Preserve the existing product packages. Bind the upload to package and advertised-action gates.
+2. Implement the trusted worker, real Android PIE driver, runtime preparation and independent extension packaging module. Integrate the same generated runtime/worker payloads into product execution. Compare both APK inventories per ABI and test editor/worker parity, action routing, output and cancellation on GitHub.
+3. Integrate the manifest, canonical capabilities and same-run candidate/gate/promotion workflow. Preserve the existing product packages. Bind upload outputs directly through the reviewed job graph. Generate the adopted canonical provenance only from actual inputs; prebuilt acquisition is not a same-run VM build or a signed separate runtime receipt.
 4. Pin the delivered green Core revision, then wire the OHOS receiver and both resource generators. Exercise authenticated callers, wrong identities, bounded transfer, output grants, cancellation, lifetime and parity on hosted checks.
 5. Supply Next and release with immutable candidate evidence. Record each cross-repository acceptance gate separately. Merge code using a fully green PR, then verify main and retire the branch. A failed integration leaves that platform unavailable and the existing product usable.
