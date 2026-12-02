@@ -355,7 +355,6 @@ jobs:
             qflistudio/build/ci-diagnostics/flutter/
             qflistudio/build/ci-intermediates/flutter/
             ${{ runner.temp }}/ohos-package/flutter-build.log
-            ${{ runner.temp }}/ohos-package/hvigor-assemble-app.log
             ${{ runner.temp }}/ohos-package/build-facts.json
           retention-days: 3
           if-no-files-found: warn

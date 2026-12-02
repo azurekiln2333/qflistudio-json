@@ -18,14 +18,14 @@ PINNED_FLUTTER_COMMIT = "adaf911c35c9136a7d18fc424d714c9ec7724e60"
 OHOS_BUILD_OPTIONS = ("--release", "--target-platform", "ohos-arm64", "--no-pub", "--no-codesign")
 
 
-def flutter_build_commands(executable):
-    """Use Flutter's pinned HAP and APP drivers with identical build options."""
-    return ([executable, "build", "hap", *OHOS_BUILD_OPTIONS],
-            [executable, "build", "app", *OHOS_BUILD_OPTIONS])
+def flutter_build_app_command(executable):
+    """Build the unsigned OHOS APP through the pinned Flutter driver."""
+    return [executable, "build", "app", *OHOS_BUILD_OPTIONS]
 
 
 class PackageError(ValueError):
     pass
+
 
 def require(condition, message):
     if not condition:
@@ -40,10 +40,10 @@ def file_sha(path):
     return digest.hexdigest()
 
 
-def select_unsigned(roots, suffix, *, hap_anchor=None, source_root=None):
-    """Allow post-assemble aliases only against the retained Flutter path/hash."""
+def select_unsigned_app(roots, source_root=None):
+    """Select identical unsigned APP outputs; reject links and signed candidates."""
     candidates = sorted({path.absolute() for root in roots if root.is_dir()
-                         for path in root.rglob("*" + suffix)
+                         for path in root.rglob("*.app")
                          if path.is_file() or path.is_symlink()})
     hashes = {}
     # Bound diagnostics and hashing if a build unexpectedly emits many outputs.
@@ -57,27 +57,12 @@ def select_unsigned(roots, suffix, *, hap_anchor=None, source_root=None):
             "path": name[:512], "bytes": size, "sha256": hashes.get(path),
             "linked": linked}, sort_keys=True), flush=True)
     require(len(candidates) <= 32, "oversized-ohos-output-inventory")
-    require(candidates, f"missing-unsigned-{suffix[1:]}")
+    require(candidates, "missing-unsigned-app")
     require(not any(path.is_symlink() for path in candidates), "linked-ohos-output")
-    require(not any(re.search(r"(?:^|[-_])signed\.(?:hap|app)$", path.name, re.I)
+    require(not any(re.search(r"(?:^|[-_])signed\.app$", path.name, re.I)
                     for path in candidates), "unexpected-signed-ohos-output")
-    anchor = None
-    if hap_anchor is not None:
-        require(suffix == ".hap", "hap-anchor-requires-hap-selection")
-        anchor, expected_hash = hap_anchor
-        anchor = Path(anchor).absolute()
-        require(anchor in candidates and anchor.name.endswith("-unsigned.hap") and
-                isinstance(expected_hash, str) and re.fullmatch(r"[0-9a-f]{64}", expected_hash),
-                "missing-flutter-hap-anchor")
-        require(hashes[anchor] == expected_hash, "flutter-hap-anchor-drift")
-    elif suffix == ".hap":
-        require(all(path.name.endswith("-unsigned.hap") for path in candidates),
-                "unexpected-hap-output-name")
-    require(len(set(hashes.values())) == 1, f"ambiguous-unsigned-{suffix[1:]}")
-    if anchor is not None:
-        # Equal hashes bind every alias to these exact unsigned container bytes.
-        inspect_hap(anchor)
-    return anchor if anchor is not None else candidates[0]
+    require(len(set(hashes.values())) == 1, "ambiguous-unsigned-app")
+    return candidates[0]
 
 
 def unsigned_zip(source):
@@ -188,6 +173,7 @@ def inspect_hap(source):
 
 
 def app_payload(path):
+    """Return the original nested HAP bytes and their verified identity/hash evidence."""
     bundle = unsigned_zip(path)
     try:
         names = [item.filename for item in bundle.infolist() if not item.is_dir()]
@@ -231,25 +217,16 @@ def validate_build_facts(facts, pair, commit, run_id, attempt):
     require(isinstance(facts, dict) and facts.get("packageBuilt") is True and
             facts.get("appCommit") == commit and facts.get("runId") == run_id and
             facts.get("runAttempt") == attempt and facts.get("ohosPackages") == pair and
-            type(facts.get("appBuildExitCode")) is int and facts["appBuildExitCode"] == 0 and
-            type(facts.get("buildExitCode")) is int and facts["buildExitCode"] == 0,
+            type(facts.get("appBuildExitCode")) is int and facts["appBuildExitCode"] == 0,
             "ohos-build-facts-mismatch")
     executable = facts.get("flutterExecutable")
-    command, app_command = facts.get("command"), facts.get("appCommand")
-    expected_hap, expected_app = flutter_build_commands(executable)
-    anchor = facts.get("flutterHapAnchor")
+    command = facts.get("appCommand")
     before, after = facts.get("profileSha256Before"), facts.get("profileSha256After")
     profile_paths = {"ohos/build-profile.json5", "ohos/entry/build-profile.json5"}
     require(isinstance(executable, str) and Path(executable).is_absolute() and
             Path(executable).name == "flutter" and
             facts.get("flutterCommit") == PINNED_FLUTTER_COMMIT and
-            isinstance(command, list) and command == expected_hap and
-            isinstance(app_command, list) and app_command == expected_app and
-            isinstance(anchor, dict) and set(anchor) == {"path", "bytes", "sha256"} and
-            isinstance(anchor.get("path"), str) and not Path(anchor["path"]).is_absolute() and
-            ".." not in Path(anchor["path"]).parts and anchor["path"].endswith("-unsigned.hap") and
-            type(anchor.get("bytes")) is int and anchor["bytes"] == pair["hap"]["bytes"] and
-            anchor.get("sha256") == pair["hap"]["sha256"] == pair["nestedHap"]["sha256"] and
+            command == flutter_build_app_command(executable) and
             isinstance(before, dict) and set(before) == profile_paths and after == before and
             all(isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value)
                 for value in before.values()) and

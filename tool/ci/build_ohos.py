@@ -11,8 +11,8 @@ import shutil
 import signal
 import subprocess
 import zipfile
-from ohos_packages import (PINNED_FLUTTER_COMMIT as PINNED_FLUTTER, flutter_build_commands,
-                           inspect_pair, select_unsigned, validate_build_facts)
+from ohos_packages import (PINNED_FLUTTER_COMMIT as PINNED_FLUTTER, app_payload,
+                           flutter_build_app_command, inspect_pair, select_unsigned_app, validate_build_facts)
 
 PACKAGING_FILTER = {'excludes': ['**/x86_64/*.so']}
 
@@ -202,9 +202,8 @@ def main():
                                if path.suffix in ('.hap', '.app')) for root in roots):
         fail('Pre-existing HAP/APP found; this job requires a fresh package window')
     # The pinned Flutter driver also supplies generated Dart defines to Hvigor.
-    command, app_command = flutter_build_commands(str(flutter))
+    app_command = flutter_build_app_command(str(flutter))
     log = output / 'flutter-build.log'
-    app_log = output / 'hvigor-assemble-app.log'
     facts = {
         'appCommit': git(app, 'rev-parse', 'HEAD'),
         'coreCommit': core_commit,
@@ -225,7 +224,6 @@ def main():
         'compiledTargetApiVerified': False,
         'compiledTargetApiValidation': 'not-inspected',
         'hapNativeAbiVerified': False,
-        'command': command,
         'appCommand': app_command,
         'signing': 'unsigned; signing is required before distribution/installation',
         'deviceValidation': 'none',
@@ -236,9 +234,9 @@ def main():
     }
     facts_path = output / 'build-facts.json'
     try:
-        print('Running on the GitHub runner: ' + ' '.join(command), flush=True)
+        print('Running on the GitHub runner: ' + ' '.join(app_command), flush=True)
         with log.open('wb') as stream:
-            process = subprocess.Popen(command, cwd=app, stdout=stream, stderr=subprocess.STDOUT,
+            process = subprocess.Popen(app_command, cwd=app, stdout=stream, stderr=subprocess.STDOUT,
                                        stdin=subprocess.DEVNULL, start_new_session=True)
             try:
                 code = process.wait(timeout=2700)
@@ -251,42 +249,11 @@ def main():
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 fail('OHOS build exceeded its 45-minute process deadline')
-        facts['buildExitCode'] = code
+        facts['appBuildExitCode'] = code
         with log.open(encoding='utf-8', errors='replace') as stream:
             print(''.join(deque(stream, maxlen=120)))
         if code != 0:
-            fail(f'Flutter HAP build exited {code}; see {log}')
-        # Capture the Flutter output before assembleApp, so a later repack cannot
-        # silently substitute a different current HAP.
-        source = select_unsigned(roots, '.hap', source_root=app)
-        hap_before = sha256(source)
-        hap_anchor = (source, hap_before)
-        facts['flutterHapAnchor'] = {
-            'path': source.relative_to(app).as_posix(),
-            'bytes': source.stat().st_size, 'sha256': hap_before,
-        }
-        inspect_hap(source, facts)
-        print('Running on the GitHub runner: ' + ' '.join(app_command), flush=True)
-        with app_log.open('wb') as stream:
-            process = subprocess.Popen(app_command, cwd=app, stdout=stream,
-                                       stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                       start_new_session=True)
-            try:
-                app_code = process.wait(timeout=1200)
-            except subprocess.TimeoutExpired:
-                facts['appTimedOut'] = True
-                os.killpg(process.pid, signal.SIGTERM)
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait()
-                fail('Flutter APP build exceeded its 20-minute process deadline')
-        facts['appBuildExitCode'] = app_code
-        with app_log.open(encoding='utf-8', errors='replace') as stream:
-            print(''.join(deque(stream, maxlen=120)))
-        if app_code != 0:
-            fail(f'Flutter APP build exited {app_code}; see {app_log}')
+            fail(f'Flutter APP build exited {code}; see {log}')
         facts['profileSha256After'] = {
             str(path.relative_to(app)): sha256(path)
             for path in (profile_path, module_profile_path)
@@ -298,15 +265,13 @@ def main():
             fail('Build changed the full immutable native input archive')
         if sha256(lock) != lock_before:
             fail('Build changed the enforced pubspec.lock')
-        source = select_unsigned(roots, '.hap', hap_anchor=hap_anchor, source_root=app)
-        if sha256(source) != hap_before:
-            fail('Hvigor assembleApp changed the current Flutter unsigned HAP')
-        app_source = select_unsigned(roots, '.app', source_root=app)
-        inspect_pair([source, app_source])
+        app_source = select_unsigned_app(roots, source_root=app)
         destination = output / 'qflistudio-json-ohos-arm64-unsigned.hap'
         app_destination = output / 'qflistudio-json-ohos-arm64-unsigned.app'
-        shutil.copyfile(source, destination)
         shutil.copyfile(app_source, app_destination)
+        # Export the exact entry that Hvigor put in the APP for signing.
+        destination.write_bytes(app_payload(app_destination)[0])
+        inspect_hap(destination, facts)
         pair = inspect_pair([destination, app_destination])
         facts.update(packageBuilt=True, hapPath=str(destination), hapSha256=pair['hap']['sha256'],
                      appPath=str(app_destination), appSha256=pair['app']['sha256'], ohosPackages=pair,

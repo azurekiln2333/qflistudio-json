@@ -42,15 +42,15 @@ Initial source evidence:
   values and application identifiers use the actual source identities above.
 - `tool/ci/ohos_packages.py` (new): bounded read-only unsigned ZIP, package
   selection, compiled identity and HAP/APP pair checks shared by gates.
-- `tool/ci/build_ohos.py`: run `flutter build hap` and `flutter build app` from
-  the app root with identical `--release --target-platform ohos-arm64 --no-pub
-  --no-codesign` options. The pinned Flutter driver invokes Hvigor
-  `assembleApp` for APP. Capture the HAP path and hash before APP assembly;
-  reject stale, signed or byte-divergent aliases; inspect and export the
-  unsigned pair, commands and hashes as producer evidence.
+- `tool/ci/build_ohos.py`: from the app root, run one pinned Flutter
+  `flutter build app --release --target-platform ohos-arm64 --no-pub
+  --no-codesign`. Hvigor `assembleApp` emits the unsigned APP. Extract its
+  unique genuine entry HAP unchanged and stage those exact bytes beside the
+  original APP. Do not run a second HAP build or use synthetic containers as
+  output.
 - `tool/ci/native_dependencies.py`: inspect the APP's single nested HAP with
-  the existing native fingerprint/CA/ABI checks. Bind its exact HAP bytes and
-  bundle/version identity to the separately verified current HAP.
+  the existing native fingerprint/CA/ABI checks. Bind its exact bytes and
+  bundle/version identity to the standalone HAP extracted from that APP.
 - `tool/ci/finish_platform.py`: require both OHOS package types, stage producer
   facts only after pair/native/lock verification.
 - `tool/ci/stage_artifact.py`: record the unsigned pair, package hashes and
@@ -77,15 +77,19 @@ builds, package commands, dependency resolution or SDK operations run.
 
 GitHub verify executes Python regressions for unsigned APP candidate ambiguity,
 signed outer/nested containers, unsafe/duplicate/encrypted members, wrong nested
-bundle/version, HAP byte mismatch, absent APP, fingerprint/CA/arm64 enforcement,
-staging/provenance/checksum binding and the fixed release manifest contract.
-Synthetic fixtures do not claim a real package build or device validation.
+bundle/version, extracted HAP byte mismatch, absent APP, fingerprint/CA/arm64
+enforcement, staging/provenance/checksum binding and the fixed release manifest
+contract. Synthetic fixtures test helper behavior only; they do not claim a real
+package build or device validation.
 
-PR build jobs must produce actual unsigned HAP and APP through Flutter/Hvigor.
-All-six must require both plus the existing twelve package/native sets and
-exact run/commit identity. Keep artifacts on GitHub; inspect only gh metadata
-and logs. The lead records immutable source SHAs, run IDs, job conclusions and
-package hashes after cloud validation and serializes commits/pushes.
+The package producer runs one pinned Flutter `build app` command. The emitted
+unsigned APP is the only package-build source. Extract its unique genuine entry
+HAP unchanged and stage those bytes with the original APP. Do not run a separate
+HAP compilation, synthesize package containers or compare against an earlier
+build. The full PR job must build one genuine current-run APP, extract its unique
+genuine entry HAP unchanged, stage both packages, verify their metadata and native
+evidence, and pass staging checksums and the full all-six gate for the exact
+run/commit.
 
 ## Source handoff: READY, frozen (2026-12-02)
 
@@ -101,20 +105,19 @@ The final source follow-up closes the lead's early-staging finding:
 - Shared `validate_native_evidence` requires repository, target, phase, status,
   commit, run ID and run attempt before the stager creates its output directory.
   It binds the two package rows and compares the nested HAP native record with
-  the separately verified HAP, excluding only their different source paths.
+  the standalone HAP extracted byte-for-byte from that APP, excluding only their
+  different source paths.
 - All-six reuses the native evidence gate and requires equality between the
   installer artifact's `native-verify.json` and the native artifact's
   `verify.json`. Both files remain covered by their artifact checksums.
-- Producer facts require the reviewed Flutter HAP and APP command sequences,
-  both unchanged profile hashes, the product profile anchor, successful integer
-  exit codes, the current pair and the exact source/run identity.
-- The 17 cloud-only unittest methods construct actual ZIP/signing-footer/ELF
-  bytes. They execute the real pair, native parser, stager, checksum and OHOS
-  all-six helper paths. Environment/argv are patched; package/native parsers
-  are not mocked. Negative cases cover stale native headers, nested native
-  record drift, incomplete package rows and installer/native evidence drift.
-  These generated fixtures are synthetic, not production packages or device
-  acceptance evidence.
+- Producer facts require the reviewed single Flutter APP command, unchanged
+  profile hashes, product profile anchor, successful exit code, extracted HAP
+  and original APP, and exact source/run identity.
+- The prior frozen source snapshot had 17 cloud-only unittest methods that
+  constructed ZIP/signing-footer/ELF fixtures and exercised package, native,
+  staging, checksum and all-six helper paths. Those synthetic fixtures tested
+  helper behavior only; they were not production packages or device acceptance.
+  The later run recorded below reports 30 packaging tests.
 
 The source diff preserves the approved core, Flutter/OHOS Flutter, SDK, Node,
 Android and native input pins. The fixed manifest retains the actual Android
@@ -125,19 +128,17 @@ packaging source defect in the final reviewed snapshot.
 
 ### Remaining integration and acceptance gates
 
-1. The lead must integrate `docs/README.zh-CN.md` and `docs/README.zh-TW.md`
-   before pushing the workflow change that lints those paths. README ownership
-   remains with p4/lead; the packaging worker does not edit those documents.
-2. The lead must record success for cloud unittest at the exact new source SHA.
-   Command: `python -m unittest discover -s tool/ci -p 'test_*.py' -v`.
-3. The same reviewed source must produce the real unsigned APP through Hvigor
-   `assembleApp`, preserve the Flutter HAP bytes and pass pair/native verification,
-   staging checksums and the all-six gate in the PR workflow. Record both package
-   hashes from cloud logs/summary, the immutable source SHA, run ID, attempt and
-   job conclusions. No cloud pass is claimed by this source handoff.
-4. Per lead/p5's supplied review, run `46735396033` at `3789e95` used the old
-   HAP-only workflow and failed after iOS cancellation and the all-six prerequisite
-   failure. It does not validate APP and must not be cited as APP success.
+1. The lead must record cloud acceptance for the single APP-build policy at
+   one immutable source SHA. Run the packaging regressions and the real pinned
+   Flutter `build app` command. Extract the genuine nested HAP, stage the exact
+   bytes beside the APP, verify both package metadata and native fingerprints,
+   then pass checksums and all-six for the same run/commit. Record test results,
+   source SHA, run ID/attempt, job conclusions and package hashes. Run
+   `46818428345` passed its tests but failed the prior separate-HAP hash policy.
+   It does not pass this revised acceptance gate.
+2. The historical run `46735396033` at `3789e95` used the old HAP-only workflow
+   and failed after iOS cancellation and the all-six prerequisite failure. It
+   does not validate APP and is not APP success evidence.
 
 ### CI fixture follow-up: READY, frozen
 
@@ -154,71 +155,59 @@ offset, and flips the encryption flag in that entry's actual header. It retains
 the exact `encrypted-ohos-member` assertion. Production validation is unchanged.
 No local test, lint, build, install, package or download ran. No Git mutation ran.
 
-### CI producer-input follow-up: pinned Flutter driver; cloud validation pending
+### CI producer-input follow-up: historical two-build result and current policy
 
-Historical failure: run `46794790759`, job `143171445085`, at source
-`06a6d57babdca8daa37d804a6a8de2b998144f9a`, shows `PackageHap` and
-`CompileArkTS` under bare `assembleApp`. That task completed before the
-producer failed with `unexpected-hap-output-name`. The log does not record
-the unexpected alias names or contents. It does not validate the revised
-Flutter-driven invocation or establish an accepted HAP/APP pair.
+At source `90ec251606e2f313f94dbbade3191b1ed6966a5f`, GitHub Actions run
+`46818428345` split test and build evidence across jobs. Verify job
+`143245787128` recorded 30 packaging tests and 124 Flutter tests passing. Build
+job `143247453266` recorded a 15.3-second `assembleApp` execution, then failed
+the old policy that required a separate HAP build to match the APP's entry HAP.
 
-The pinned OHOS Flutter revision is `adaf911c35c9136a7d18fc424d714c9ec7724e60`.
-Run both package commands from the app root, using identical release inputs:
+The separately built HAP had SHA-256
+`e842647d536c2b2d847ae6e6739991d0d8c3d716a139b5615ffdc3ed0bdb13cb`. The build
+log printed SHA-256
+`bd941aa533cd82511a287f14d83f1e7de6ddea4c6a51fd3ee5961165b4118cb4` for a HAP
+candidate at `ohos/entry/build/default/outputs/default/app/entry-default.hap`
+and for the canonical module output. Both candidates measured 45,930,162 bytes.
+The candidate hash was logged before policy selection failed. The producer did
+not inspect the APP ZIP, so that hash is not a verified hash of the HAP stored
+inside the APP. The old comparison policy failed; these values are historical
+output evidence, not current inputs or acceptance hashes.
+
+### Current producer policy: one APP build and its authentic nested HAP
+
+Build one APP with the pinned Flutter OHOS driver from the app root:
 
 ```text
-flutter build hap --release --target-platform ohos-arm64 --no-pub --no-codesign
 flutter build app --release --target-platform ohos-arm64 --no-pub --no-codesign
 ```
 
-The pinned Flutter source explains why both stages use the driver rather than
-calling `hvigorw` directly:
+The pinned Flutter revision is `adaf911c35c9136a7d18fc424d714c9ec7724e60`.
+Source evidence: `build_app.dart` blob
+`f271dfe1745faa4b46a6dd2985ab2397f0be375a` defines the APP build command;
+`flutter_command.dart` blob `060fbddd3ff27060041e7b1ea450327251f9628b`
+generates Dart defines even without project-defined values; and `hvigor.dart`
+blob `210400fc1256af7c048b25f5c5c7ebb5573502d7` invokes Hvigor
+`assembleApp` and forwards Flutter build inputs.
 
-- `packages/flutter_tools/lib/src/commands/build_app.dart`, blob
-  `f271dfe1745faa4b46a6dd2985ab2397f0be375a`, defines the APP build entry and
-  forwards the common build inputs.
-- `packages/flutter_tools/lib/src/runner/flutter_command.dart`, blob
-  `060fbddd3ff27060041e7b1ea450327251f9628b`, generates Dart defines even when
-  the project supplies no user defines.
-- `packages/flutter_tools/lib/src/ohos/hvigor.dart`, blob
-  `210400fc1256af7c048b25f5c5c7ebb5573502d7`, invokes Hvigor `assembleApp` and
-  forwards Flutter target/platform and BuildInfo values.
+Treat the APP emitted by that command as the only package-build source. Select
+its unique authentic unsigned entry HAP, extract the exact stored bytes without
+modifying or rebuilding the container, and stage those bytes as the standalone
+HAP beside the original APP. Do not build HAP separately. Do not synthesize a
+HAP or APP, reuse a package from another run, or require equality with a
+previous-build HAP hash.
 
-A fixed five-property list does not describe the full APP invocation. The
-Flutter driver supplies generated inputs as well as explicit build options.
-The earlier direct-Hvigor proposal cited `qflistudio-web`
-`84fb4a1aa9b59b5e9900875f47d4bcf2afeb2e05` and `qflistudio-python`
-`f606246585f01d517307ea00516c482eba785e1a`. Those sibling snapshots do not
-replace the pinned Flutter source evidence above.
+Inspect the extracted HAP and original APP. Verify unsigned status, nested
+package uniqueness, metadata, bundle/version identity, native fingerprint, CA
+and arm64 ABI. Bind both files, producer evidence, native verification, staged
+checksums, commit, run ID and attempt. The all-six gate must validate the same
+pair and exact-run evidence. Keep signingConfigs empty. A real current-run APP,
+its extracted HAP and every native/all-six gate are required for acceptance.
 
-Use the two Flutter command argument lists and pinned source references as
-command evidence. Do not add `--verbose` or parse verbose Hvigor traces to
-reconstruct BuildInfo or generated Dart define values.
-
-Keep the product signing configuration empty. The expected result is one real,
-unsigned standalone HAP and one unsigned APP whose nested HAP has the same
-bytes and bundle/version identity. No cloud run for this revised invocation is
-recorded here, so the package pair and build acceptance remain pending.
-
-Anchor selection to the standalone HAP produced by the first command. Record
-its path, size and SHA-256 before running APP assembly. Require that original
-anchor to remain present and unchanged afterward. Accept additional HAP paths
-only when their bytes match the anchor exactly. Reject symlinks, signed outputs,
-distinct hashes, excess candidates or a missing anchor. Select the APP only
-when its candidates agree byte-for-byte, then inspect the HAP/APP pair.
-
-Producer evidence must retain both Flutter command argument lists, the pinned
-Flutter revision, source commit, run ID and attempt, anchor path/hash, package
-paths and both package hashes. The build log and step summary report the HAP
-and APP SHA-256 values. Native verification, staging checksums and the all-six
-gate must accept this same pair before the cloud acceptance gate passes.
-Preserve the fresh-window guard, before/after profile and native-archive hashes,
-enforced Pub lock, native verification and source/run identity checks.
-
-The lead must run the packaging regressions and real package build in GitHub
-Actions at the next immutable source SHA. Record the actual test results, run
-ID, attempt, job conclusions and both package hashes after that run. No new
-test count, package hash or cloud result is claimed in this research follow-up.
-Only this research file changed in this follow-up. No local validation,
-Git write, nested agent or download ran. READY for lead review and commit;
-frozen pending the lead's next cloud run.
+The recorded 30 packaging and 124 Flutter test passes belong to verify job
+`143245787128`. Build job `143247453266` produced the HAP candidate logs and
+15.3-second `assembleApp` duration, then failed the old separate-HAP hash
+policy. Its `bd941aa533cd82511a287f14d83f1e7de6ddea4c6a51fd3ee5961165b4118cb4`
+hash is a logged output-candidate hash, not an inspected APP member hash. The
+run does not establish acceptance of the revised single-build policy or its
+native and all-six gates. Record those only from a later successful cloud run.
