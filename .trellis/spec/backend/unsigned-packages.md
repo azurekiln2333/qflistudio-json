@@ -9,7 +9,8 @@ the private release repository. JSON has no approved OHOS AGC profile yet.
 ## 2. Signatures
 
 - `build_ohos.py --app-dir . --output-dir <RUNNER_TEMP child> --api-level 26
-  --flutter-commit <reviewed pin>` runs Flutter HAP and Hvigor `assembleApp`.
+  --flutter-commit <reviewed pin>` builds the HAP and APP with the pinned OHOS
+  Flutter SDK. Its `build app` command invokes Hvigor `assembleApp`.
 - `finish_platform.py --platform ohos --target ohos-arm64 --signing unsigned
   --package <HAP> --package <APP> --build-facts <JSON>` verifies before staging.
 - `ohos_packages.inspect_pair(paths)` requires exactly one `.hap` and one `.app`.
@@ -27,6 +28,12 @@ must match the separately staged HAP. Reject signed containers, ambiguous
 outputs, unsafe member paths, duplicate entries and unexpected nested packages.
 Apply the existing qfli_git fingerprint, CA and arm64 ABI checks to the nested
 HAP as well as the standalone HAP. An APP extension alone proves no native fact.
+
+Use the same release, arm64, no-Pub and no-codesign options for both Flutter
+commands. The pinned Flutter driver generates `DART_DEFINES` even when the
+project supplies no user defines. Let the driver forward its complete BuildInfo
+to Hvigor. Preserve the hash of the standalone HAP and compare it with the HAP
+inside the APP before staging.
 
 Bind producer facts, native verification, BUILD_INFO and SHA256SUMS to the same
 commit, run ID, run attempt and package pair. Retain profile, native archive and
