@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+from contextlib import redirect_stdout
 import hashlib
 import io
 import json
@@ -30,6 +31,8 @@ import stage_artifact
 SOURCE = Path(__file__).resolve().parents[2]
 COMMIT, RUN, ATTEMPT = "a" * 40, "123", "1"
 IDENTITY = (COMMIT, RUN, ATTEMPT)
+FLUTTER_COMMIT = "adaf911c35c9136a7d18fc424d714c9ec7724e60"
+FLUTTER_EXECUTABLE = str(SOURCE / "fixture-flutter/bin/flutter")
 CA = b"test CA bytes; not a credential"
 EXPORTS = ["qfli_test_export"]
 ENV = {"GITHUB_ACTIONS": "true", "GITHUB_SHA": COMMIT, "GITHUB_RUN_ID": RUN,
@@ -117,8 +120,13 @@ def native_records():
 def producer_facts(pair):
     return {"packageBuilt": True, "appCommit": COMMIT, "runId": RUN, "runAttempt": ATTEMPT,
             "ohosPackages": pair, "appBuildExitCode": 0, "buildExitCode": 0,
-            "appCommand": ["/sdk/hvigorw", "--mode", "project", "-p", "product=default",
-                           "-p", "buildMode=release", "assembleApp", "--no-daemon"],
+            "flutterExecutable": FLUTTER_EXECUTABLE, "flutterCommit": FLUTTER_COMMIT,
+            "command": [FLUTTER_EXECUTABLE, "build", "hap", "--release", "--target-platform",
+                        "ohos-arm64", "--no-pub", "--no-codesign"],
+            "appCommand": [FLUTTER_EXECUTABLE, "build", "app", "--release", "--target-platform",
+                           "ohos-arm64", "--no-pub", "--no-codesign"],
+            "flutterHapAnchor": {"path": "build/ohos/hap/entry-default-unsigned.hap",
+                                 "bytes": pair["hap"]["bytes"], "sha256": pair["hap"]["sha256"]},
             "profileSha256": "b" * 64,
             "profileSha256Before": {"ohos/build-profile.json5": "b" * 64,
                                     "ohos/entry/build-profile.json5": "c" * 64},
@@ -167,6 +175,97 @@ class PackagingTests(unittest.TestCase):
         (mirror / "default.app").write_bytes(data + b"different")
         with self.assertRaisesRegex(ohos.PackageError, "ambiguous-unsigned-app"):
             ohos.select_unsigned([first, mirror], ".app")
+
+    def hap_outputs(self):
+        roots = [self.root / "build/ohos", self.root / "ohos/entry/build", self.root / "ohos/build"]
+        canonical = roots[0] / "hap/entry-default-unsigned.hap"
+        canonical.parent.mkdir(parents=True)
+        canonical.write_bytes(hap_bytes())
+        selected = ohos.select_unsigned(roots, ".hap", source_root=self.root)
+        anchor = (selected, ohos.file_sha(selected))
+        # Representative APP assembly alias layout; the failed cloud log did
+        # not print its actual extra HAP names. Never trust the fixture name.
+        alias = roots[2] / "outputs/default/entry-default.hap"
+        alias.parent.mkdir(parents=True)
+        return roots, canonical, alias, anchor
+
+    def test_post_assemble_hap_alias_keeps_original_path_and_exact_bytes(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias.write_bytes(canonical.read_bytes())
+        selected = ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+        self.assertEqual(selected, canonical)
+        self.assertEqual(ohos.file_sha(selected), anchor[1])
+        app = self.root / "default.app"
+        app.write_bytes(app_bytes(alias.read_bytes()))
+        self.assertEqual(ohos.inspect_pair([selected, app])["nestedHap"]["sha256"], anchor[1])
+
+    def test_pre_assemble_hap_alias_name_still_rejected(self):
+        roots, canonical, alias, _ = self.hap_outputs()
+        alias.write_bytes(canonical.read_bytes())
+        with self.assertRaisesRegex(ohos.PackageError, "unexpected-hap-output-name"):
+            ohos.select_unsigned(roots, ".hap", source_root=self.root)
+
+    def test_post_assemble_hap_alias_conflicting_bytes_rejected(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias.write_bytes(hap_bytes(extras=[("different.txt", b"rebuilt HAP")]))
+        with self.assertRaisesRegex(ohos.PackageError, "ambiguous-unsigned-hap"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+
+    def test_post_assemble_signed_hap_alias_name_rejected(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias = alias.with_name("entry-default-signed.hap")
+        alias.write_bytes(canonical.read_bytes())
+        with self.assertRaisesRegex(ohos.PackageError, "unexpected-signed-ohos-output"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+
+    def test_post_assemble_alias_cannot_replace_missing_or_changed_anchor(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias.write_bytes(canonical.read_bytes())
+        original = canonical.read_bytes()
+        canonical.unlink()
+        with self.assertRaisesRegex(ohos.PackageError, "missing-flutter-hap-anchor"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+        # Even if every output now agrees, the captured pre-assemble SHA wins.
+        changed = hap_bytes(extras=[("different.txt", b"changed anchor and alias")])
+        canonical.write_bytes(changed)
+        alias.write_bytes(changed)
+        with self.assertRaisesRegex(ohos.PackageError, "flutter-hap-anchor-drift"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+        self.assertNotEqual(hashlib.sha256(original).hexdigest(), ohos.file_sha(canonical))
+
+    def test_post_assemble_linked_hap_alias_rejected(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias.symlink_to(canonical)
+        with self.assertRaisesRegex(ohos.PackageError, "linked-ohos-output"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+
+    def test_post_assemble_signed_content_never_passes_alias_hash_equality(self):
+        roots, canonical, alias, _ = self.hap_outputs()
+        data = signed_bytes(canonical.read_bytes())
+        canonical.write_bytes(data)
+        alias.write_bytes(data)
+        anchor = (canonical, ohos.file_sha(canonical))
+        with self.assertRaisesRegex(ohos.PackageError, "signed-ohos-container"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+
+    def test_hap_candidate_diagnostics_bind_relative_path_size_and_hash(self):
+        roots, canonical, alias, anchor = self.hap_outputs()
+        alias.write_bytes(canonical.read_bytes())
+        output = io.StringIO()
+        with redirect_stdout(output):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+        rows = [json.loads(line.removeprefix("OHOS output candidate "))
+                for line in output.getvalue().splitlines()]
+        self.assertEqual({row["path"] for row in rows},
+                         {canonical.relative_to(self.root).as_posix(), alias.relative_to(self.root).as_posix()})
+        self.assertTrue(all(row["sha256"] == anchor[1] and
+                            row["bytes"] == canonical.stat().st_size and not row["linked"] for row in rows))
+        for index in range(31):
+            (alias.parent / f"mirror-{index}.hap").write_bytes(canonical.read_bytes())
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(ohos.PackageError, "oversized-ohos-output-inventory"):
+            ohos.select_unsigned(roots, ".hap", hap_anchor=anchor, source_root=self.root)
+        self.assertEqual(len(output.getvalue().splitlines()), 32)
 
     def test_missing_and_signed_app_candidates_rejected(self):
         with self.assertRaisesRegex(ohos.PackageError, "missing-unsigned-app"):
@@ -279,24 +378,28 @@ class PackagingTests(unittest.TestCase):
         actual = build_ohos.load_profile(SOURCE / "ohos/build-profile.json5")["app"]
         build_ohos.validate_profile(actual)
 
-    def test_build_facts_bind_hvigor_profiles_current_pair_and_run(self):
+    def test_flutter_build_commands_share_the_pinned_driver_and_supported_options(self):
+        self.assertEqual(build_ohos.PINNED_FLUTTER, FLUTTER_COMMIT)
+        self.assertEqual(ohos.PINNED_FLUTTER_COMMIT, FLUTTER_COMMIT)
+        hap_command, app_command = ohos.flutter_build_commands(FLUTTER_EXECUTABLE)
+        self.assertEqual(hap_command, [FLUTTER_EXECUTABLE, "build", "hap", "--release",
+                                      "--target-platform", "ohos-arm64", "--no-pub", "--no-codesign"])
+        self.assertEqual(app_command, [FLUTTER_EXECUTABLE, "build", "app", "--release",
+                                      "--target-platform", "ohos-arm64", "--no-pub", "--no-codesign"])
+        self.assertEqual(hap_command[0], app_command[0])
+        self.assertEqual(hap_command[3:], app_command[3:])
+
+    def test_build_facts_bind_flutter_profiles_current_pair_and_run(self):
         pair = ohos.inspect_pair(self.pair())
         facts = producer_facts(pair)
         ohos.validate_build_facts(facts, pair, *IDENTITY)
-        for key, value in (("appCommit", "d" * 40), ("runId", "456"), ("runAttempt", "2"),
-                           ("ohosPackages", {}), ("appCommand", ["zip"]),
-                           ("profileSha256After", {}), ("profileSha256", "d" * 64),
-                           ("appBuildExitCode", 1), ("buildExitCode", False)):
+        for key, value in (("packageBuilt", False), ("appCommit", "d" * 40),
+                           ("runId", "456"), ("runAttempt", "2"), ("ohosPackages", {}),
+                           ("flutterCommit", "d" * 40), ("flutterCommit", None),
+                           ("profileSha256After", {}), ("profileSha256", "d" * 64)):
             bad = copy.deepcopy(facts)
             bad[key] = value
-            with self.subTest(key=key), self.assertRaises(ohos.PackageError):
-                ohos.validate_build_facts(bad, pair, *IDENTITY)
-        for command in (facts["appCommand"][:-1],
-                        [value.replace("product=default", "product=other") for value in facts["appCommand"]],
-                        ["assembleApp", "buildMode=release"]):
-            bad = copy.deepcopy(facts)
-            bad["appCommand"] = command
-            with self.subTest(command=command), self.assertRaisesRegex(ohos.PackageError, "provenance-missing"):
+            with self.subTest(key=key, value=value), self.assertRaises(ohos.PackageError):
                 ohos.validate_build_facts(bad, pair, *IDENTITY)
         for profiles in ({"ohos/build-profile.json5": "b" * 64},
                          {"ohos/build-profile.json5": "b" * 64, "ohos/entry/build-profile.json5": "invalid"}):
@@ -304,6 +407,82 @@ class PackagingTests(unittest.TestCase):
             bad["profileSha256Before"] = bad["profileSha256After"] = profiles
             with self.subTest(profiles=profiles), self.assertRaisesRegex(ohos.PackageError, "provenance-missing"):
                 ohos.validate_build_facts(bad, pair, *IDENTITY)
+
+    def test_build_facts_reject_mismatched_hap_anchor_bytes_or_hash(self):
+        pair = ohos.inspect_pair(self.pair())
+        facts = producer_facts(pair)
+        ohos.validate_build_facts(facts, pair, *IDENTITY)
+        original_hash = pair["hap"]["sha256"]
+        changed_hash = ("0" if original_hash[0] != "0" else "1") + original_hash[1:]
+        for key, value in (("bytes", pair["hap"]["bytes"] + 1), ("sha256", changed_hash)):
+            bad = copy.deepcopy(facts)
+            bad["flutterHapAnchor"][key] = value
+            with self.subTest(anchor_field=key), self.assertRaisesRegex(
+                    ohos.PackageError, "^ohos-assemble-app-provenance-missing$"):
+                ohos.validate_build_facts(bad, pair, *IDENTITY)
+
+    def test_build_facts_reject_failed_missing_or_noninteger_exit_codes(self):
+        pair = ohos.inspect_pair(self.pair())
+        facts = producer_facts(pair)
+        for key in ("buildExitCode", "appBuildExitCode"):
+            for value in (1, -1, False, True, "0", 0.0, None):
+                bad = copy.deepcopy(facts)
+                bad[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(
+                        ohos.PackageError, "build-facts-mismatch"):
+                    ohos.validate_build_facts(bad, pair, *IDENTITY)
+            bad = copy.deepcopy(facts)
+            del bad[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ohos.PackageError, "build-facts-mismatch"):
+                ohos.validate_build_facts(bad, pair, *IDENTITY)
+
+    def test_build_facts_require_one_absolute_flutter_executable_and_pin(self):
+        pair = ohos.inspect_pair(self.pair())
+        facts = producer_facts(pair)
+        for key in ("flutterExecutable", "flutterCommit", "command", "appCommand"):
+            bad = copy.deepcopy(facts)
+            del bad[key]
+            with self.subTest(missing=key), self.assertRaisesRegex(ohos.PackageError, "provenance-missing"):
+                ohos.validate_build_facts(bad, pair, *IDENTITY)
+        for value in (None, "", "flutter", "relative/bin/flutter"):
+            bad = copy.deepcopy(facts)
+            bad["flutterExecutable"] = value
+            bad["command"][0] = bad["appCommand"][0] = value
+            with self.subTest(executable=value), self.assertRaisesRegex(ohos.PackageError, "provenance-missing"):
+                ohos.validate_build_facts(bad, pair, *IDENTITY)
+        other_executable = str(self.root / "other-flutter/bin/flutter")
+        for keys in (("command",), ("appCommand",), ("command", "appCommand")):
+            bad = copy.deepcopy(facts)
+            for key in keys:
+                bad[key][0] = other_executable
+            with self.subTest(different_executable=keys), self.assertRaisesRegex(
+                    ohos.PackageError, "provenance-missing"):
+                ohos.validate_build_facts(bad, pair, *IDENTITY)
+
+    def test_build_facts_reject_changed_or_missing_flutter_build_options(self):
+        pair = ohos.inspect_pair(self.pair())
+        facts = producer_facts(pair)
+        for key, target in (("command", "hap"), ("appCommand", "app")):
+            original = facts[key]
+            wrong_target = "app" if target == "hap" else "hap"
+            commands = [None, [], ["zip"],
+                        [FLUTTER_EXECUTABLE, "build", wrong_target, *original[3:]],
+                        [*original, "--verbose"],
+                        [value.replace("--release", "--debug") for value in original],
+                        [value.replace("ohos-arm64", "ohos-x64") for value in original],
+                        [*original[:3], "--no-pub", *original[3:]],
+                        [*original[:3], *reversed(original[3:])],
+                        [str(self.root / "hvigorw"), "--mode", "project", "-p",
+                         "product=default", "-p", "buildMode=release", "assembleApp", "--no-daemon"]]
+            commands.extend([value for value in original if value != option]
+                            for option in ("--release", "--target-platform", "ohos-arm64",
+                                           "--no-pub", "--no-codesign"))
+            for command in commands:
+                bad = copy.deepcopy(facts)
+                bad[key] = command
+                with self.subTest(stage=key, command=command), self.assertRaisesRegex(
+                        ohos.PackageError, "provenance-missing"):
+                    ohos.validate_build_facts(bad, pair, *IDENTITY)
 
     def test_finalizer_rejects_missing_app_before_calling_any_build_tool(self):
         hap = self.pair()[0]
@@ -389,6 +568,8 @@ class PackagingTests(unittest.TestCase):
         self.assertIn('signingConfigs.getByName("debug")', gradle)
         self.assertEqual(build_ohos.load_profile(SOURCE / "ohos/AppScope/app.json5")["app"]["bundleName"], ohos.BUNDLE_NAME)
         workflow = (SOURCE / ".github/workflows/app-installers.yml").read_text(encoding="utf-8")
+        self.assertEqual(re.search(r"^\s*OHOS_FLUTTER_COMMIT:\s*([0-9a-f]{40})\s*$",
+                                   workflow, re.MULTILINE)[1], FLUTTER_COMMIT)
         self.assertIn("  pull_request:", workflow)
         self.assertIn("platform: android", workflow)
         self.assertIn("target: android-multiabi", workflow)
