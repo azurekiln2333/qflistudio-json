@@ -10,10 +10,10 @@ QFLIJson is an offline JSON editor and learning app for people who work with str
 ## Features
 
 - Edit JSON with syntax highlighting and locations for syntax errors and duplicate keys.
-- Browse nested values with JSON Pointer, a path format for selecting values in a document.
+- Browse nested values with JSON Pointer, a path that selects a value in a document.
 - Format, minify, and sort object keys while keeping array order.
-- Compare documents and apply JSON Patch or Merge Patch changes.
-- Convert JSON Lines and export CSV, or escape and unescape strings.
+- Compare documents, then apply JSON Patch (a list of changes) or Merge Patch (an object merge).
+- Convert JSON Lines (one JSON value per line), export CSV, and escape or unescape strings.
 - Check documents with JSON Schema, a set of validation rules, using a local subset of the 2020-12 specification.
 - Save workspaces with several project folders, open files, and cursor positions.
 - Learn from 340 examples and 340 tutorial lessons.
