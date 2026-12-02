@@ -210,62 +210,20 @@ The following gates stay unverified. Do not read the rows above as proof of them
 - Sibling products and their runtimes. JSON evidence does not prove them.
 - Desktop-only tests as device proof. The two are separate evidence.
 
-## Limits
+## Parser and Schema contracts
 
-The app refuses work that would exceed these bounds. It reports an error and leaves the source unchanged.
+Current input, output, depth, numeric, worker, CSV and patch limits are defined in [JSON offline contracts](../.trellis/spec/json-offline.md#3-contracts).
 
-| Limit | Value |
-| --- | --- |
-| Source text | 2 Mi UTF-16 units |
-| Value nodes | 50,000 |
-| Nesting depth | 128 |
-| Converted output | 4 Mi UTF-16 units |
-| CSV cells | 200,000 |
-| Cumulative patch work | 250,000 nodes |
-| Tool worker deadline | 5 seconds |
-| Run-route file read | 2 MiB of UTF-8 bytes |
+- [JsonWorkbench](../lib/json/json_workbench.dart) implements parser, numeric, output, CSV and patch bounds.
+- [LocalJsonSchema](../lib/json/json_schema.dart) defines the supported keywords, evaluation limits and error behavior.
+- [JsonRunner](../lib/json/json_runner.dart) implements the run-route file-read bound.
+- [JsonOperationTask](../lib/json/json_tools.dart) implements worker deadlines and cancellation.
 
-Integers outside the signed 64-bit range fail with an instruction to store them as strings. The app never rounds a large integer silently. Decimal and exponent numbers use finite Dart doubles.
+## Offline host observations
 
-## JSON Schema support boundary
+Current offline behavior and permissions are defined in [JSON offline contracts](../.trellis/spec/json-offline.md#3-contracts).
 
-Tool 15 checks a document against a schema on your machine. The checker supports a local subset of JSON Schema 2020-12.
-
-| Supported | Detail |
-| --- | --- |
-| Core keywords | `type`, `enum`, `const`, `required`, `properties`, `additionalProperties`, `items`, `prefixItems` |
-| Size and count constraints | `minItems`, `maxItems`, `uniqueItems`, `minLength`, `maxLength`, `minProperties`, `maxProperties` |
-| Numeric constraints | `minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`, `multipleOf` |
-| Combination rules | `allOf`, `anyOf`, `oneOf`, `not` |
-| References | `$ref` to `#` or `#/` inside the same document, plus `$defs` and `definitions` |
-| Annotations | `$schema`, `$id`, `title`, `description`, `default`, `examples`, `$comment` |
-
-`pattern` uses Dart Unicode regular expressions.
-
-The checker reports these cases as errors. It never accepts them silently.
-
-- `format` and any keyword outside the list above.
-- A reference that is not local, such as an `http` URL.
-- A conditional rule.
-- `patternProperties` and other regular-expression property rules.
-- A nested `$id` or `$schema` that declares another resource or dialect.
-- A dialect other than 2020-12.
-- A schema nested deeper than the depth limit, or a reference cycle that exceeds the evaluation cap.
-
-A pass therefore means "valid inside this subset". It does not mean "valid under the full 2020-12 specification".
-
-## Offline boundary
-
-The profile declares `isOffline` and `offlineOnly`. It accepts `.json` files only.
-
-The recorded host checks confirm these properties. They may still depend on the platform and the package:
-
-- The OHOS module and the Android release manifest request no internet permission. The Android debug and profile manifests retain Flutter development internet permission.
-- The OHOS host registers no login route, no external URL route and no ability start.
-- A URL value inside a document stays inert data.
-- A local schema check and a URL-data check create zero HTTP clients under `HttpOverrides`.
-
-The OHOS host requests the clipboard permission. Tools and the editor copy results through the clipboard.
+The [2026-10-24 host acceptance record](../.trellis/tasks/10-22-offline-json-ide/evidence.md) reports zero HTTP clients for local schema and URL-data checks under `HttpOverrides`. The [host test source](../test/json_offline_host_test.dart) and [original OHOS research](../.trellis/tasks/10-22-offline-json-ide/research/ohos.md#native-and-offline-boundaries) describe the checks and their scope.
 
 ## Project layout
 
@@ -282,7 +240,7 @@ The OHOS host requests the clipboard permission. Tools and the editor copy resul
 | `../assets/content/` | Examples, tutorials and the catalog audit |
 | `../tool/build_json_content.py` | Content generator and checker |
 | `../test/` | Test suite |
-| `.trellis/spec/json-offline.md` | Product contracts and the validation matrix |
+| `../.trellis/spec/json-offline.md` | Product contracts and the validation matrix |
 
 Shared UI, the editor and the workspace store live in `../qflistudio-core`. Change them there, and keep their own tests and evidence with them.
 
@@ -392,45 +350,17 @@ flutter run --dart-define=QFLI_VERIFY_CATALOG=true
 
 JSON 证据不覆盖兄弟产品。
 
-## Schema 边界
+## 解析器与 Schema 约定
 
-本地 Schema 校验支持 JSON Schema 2020-12 的子集。
+输入、输出、深度、数值、工作任务、CSV 与补丁上限见 [JSON 离线约定](../.trellis/spec/json-offline.md#3-contracts)。
 
-- 类型规则包括 `type`、`enum`、`const`。
-- 对象规则包括 `properties`、`required`、`additionalProperties`。
-- 数组规则包括 `items`、`prefixItems`、`uniqueItems`。
-- 组合规则包括 `allOf`、`anyOf`、`oneOf`、`not`。
-- 校验器支持长度、数量与数值约束。
-- `$ref` 仅接受 `#` 或 `#/` 开头的文档内引用。
-- `pattern` 使用 Dart Unicode 正则。
-
-校验器拒绝不支持的关键字。校验器不获取远程 Schema。
-`format`、条件规则与 `patternProperties` 暂不受支持。
-嵌套资源声明暂不受支持。
-
-完整关键字列表见 [Schema 实现](../lib/json/json_schema.dart)。
-子集校验通过不代表完整规范校验通过。
-
-## 限制
-
-| 项目 | 上限或行为 |
-| --- | --- |
-| 输入 | 2 Mi UTF-16 代码单元。 |
-| 输出 | 4 Mi UTF-16 代码单元。 |
-| 文档深度 | 128 层。 |
-| 值节点 | 50000 个。 |
-| CSV 单元格 | 200000 个。 |
-| 补丁累计工作量 | 250000 个节点。 |
-| 工具任务 | 5 秒后超时。用户可取消任务。 |
-| 运行入口读取 | 2 MiB UTF-8 字节。 |
-
-超出有符号 64 位范围的整数必须写成字符串。
-小数与指数使用有限 Dart 双精度数。
+- [JsonWorkbench](../lib/json/json_workbench.dart) 实现解析、数值、输出、CSV 与补丁上限。
+- [LocalJsonSchema](../lib/json/json_schema.dart) 定义支持的关键字、求值上限与错误行为。
+- [JsonRunner](../lib/json/json_runner.dart) 实现运行入口的文件读取上限。
+- [JsonOperationTask](../lib/json/json_tools.dart) 实现工作任务的超时与取消。
 
 编辑器诊断只覆盖 `.json` 文档。产品不提供断点调试器。
-文档中的 URL 仅作为数据。应用不打开该 URL。
-
-产品约定见 [JSON 离线规范](../.trellis/spec/json-offline.md)。
+离线行为与权限见 [JSON 离线约定](../.trellis/spec/json-offline.md#3-contracts)。
 
 ## 原 README 技術記錄（繁體中文）
 
@@ -528,42 +458,14 @@ flutter run --dart-define=QFLI_VERIFY_CATALOG=true
 
 JSON 證據不涵蓋兄弟產品。
 
-## Schema 邊界
+## 剖析器與 Schema 約定
 
-本機 Schema 驗證支援 JSON Schema 2020-12 的子集。
+輸入、輸出、深度、數值、工作任務、CSV 與補丁上限見 [JSON 離線約定](../.trellis/spec/json-offline.md#3-contracts)。
 
-- 類型規則包含 `type`、`enum`、`const`。
-- 物件規則包含 `properties`、`required`、`additionalProperties`。
-- 陣列規則包含 `items`、`prefixItems`、`uniqueItems`。
-- 組合規則包含 `allOf`、`anyOf`、`oneOf`、`not`。
-- 驗證器支援長度、數量與數值約束。
-- `$ref` 僅接受 `#` 或 `#/` 開頭的文件內參照。
-- `pattern` 使用 Dart Unicode 正規表示式。
-
-驗證器拒絕不支援的關鍵字。驗證器不取得遠端 Schema。
-`format`、條件規則與 `patternProperties` 暫不受支援。
-巢狀資源宣告暫不受支援。
-
-完整關鍵字清單見 [Schema 實作](../lib/json/json_schema.dart)。
-子集驗證通過不代表完整規格驗證通過。
-
-## 限制
-
-| 項目 | 上限或行為 |
-| --- | --- |
-| 輸入 | 2 Mi UTF-16 程式碼單元。 |
-| 輸出 | 4 Mi UTF-16 程式碼單元。 |
-| 文件深度 | 128 層。 |
-| 值節點 | 50000 個。 |
-| CSV 儲存格 | 200000 個。 |
-| 補丁累計工作量 | 250000 個節點。 |
-| 工具工作 | 5 秒後逾時。使用者可取消工作。 |
-| 執行入口讀取 | 2 MiB UTF-8 位元組。 |
-
-超出有號 64 位元範圍的整數必須寫成字串。
-小數與指數使用有限 Dart 雙精度數。
+- [JsonWorkbench](../lib/json/json_workbench.dart) 實作剖析、數值、輸出、CSV 與補丁上限。
+- [LocalJsonSchema](../lib/json/json_schema.dart) 定義支援的關鍵字、求值上限與錯誤行為。
+- [JsonRunner](../lib/json/json_runner.dart) 實作執行入口的檔案讀取上限。
+- [JsonOperationTask](../lib/json/json_tools.dart) 實作工作任務的逾時與取消。
 
 編輯器診斷只涵蓋 `.json` 文件。產品不提供中斷點偵錯器。
-文件中的 URL 僅作為資料。應用程式不開啟該 URL。
-
-產品約定見 [JSON 離線規範](../.trellis/spec/json-offline.md)。
+離線行為與權限見 [JSON 離線約定](../.trellis/spec/json-offline.md#3-contracts)。
