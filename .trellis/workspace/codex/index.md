@@ -8,8 +8,8 @@
 
 <!-- @@@auto:current-status -->
 - **Active File**: `journal-1.md`
-- **Total Sessions**: 7
-- **Last Active**: 2026-11-27
+- **Total Sessions**: 8
+- **Last Active**: 2026-12-02
 <!-- @@@/auto:current-status -->
 
 ---
@@ -19,7 +19,7 @@
 <!-- @@@auto:active-documents -->
 | File | Lines | Status |
 |------|-------|--------|
-| `journal-1.md` | ~172 | Active |
+| `journal-1.md` | ~281 | Active |
 <!-- @@@/auto:active-documents -->
 
 ---
@@ -29,6 +29,7 @@
 <!-- @@@auto:session-history -->
 | # | Date | Title | Commits | Branch |
 |---|------|-------|---------|--------|
+| 8 | 2026-12-02 | Verify JSON product rollout and retire its branch | `bba056838921a74714d70c6a1013f99597102bfb`, `d104b913d632d7fedf102ec09d6b44f349000be5` | `main` |
 | 7 | 2026-11-27 | Android and OHOS cloud packaging corrections | `d018036` baseline; next candidate pending | `main` |
 | 6 | 2026-11-26 | GitHub preservation and cloud-only migration, validation in progress | `1a8b9fb` through `9113f2e` | `main` |
 | 5 | 2026-10-24 | JSON published-core complete suite and reliable audit exports | `d7fddf3` | `feat/offline-json-workbench` |

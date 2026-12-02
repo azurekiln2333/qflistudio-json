@@ -248,3 +248,34 @@ Date: 2026-11-27 (Asia/Shanghai). Branch: `main`. Task: `.trellis/tasks/11-26-gi
 - Pi `w5X:p5` records exact jobs, metadata and limits in `research/cloud-evidence.md`. The main coordinator reviews, commits and dispatches. Transient Pi connection failures are retried in the same Herdr panes.
 - Core owner `w63:p1` has no final migration SHA. JSON retains tested baseline `476a30acee21dc486ee2849dd8064a7be665e4d5`. Core preservation and final migration remain that owner's responsibility.
 - The target still contains only `.git` and canonical GitHub origin. Final pull, byte equality and formal handoff remain pending. Local work remains limited to Git, source edits, text and hashes. No local build/test/install or cleanup occurred.
+
+
+## Session 8: Verify JSON product rollout and retire its branch
+<!-- trellis-session: v=2 fp=199bc34709f0dcc1 -->
+
+**Date**: 2026-12-02
+**Task**: Verify JSON product rollout and retire its branch
+**Branch**: `main`
+
+### Summary
+
+Merged PR 1 after six platform packages and native gates passed. Archived the task and preserved four temporary directories in the recycler.
+
+### Git Commits
+
+| Hash | Message |
+|------|---------|
+| `bba056838921a74714d70c6a1013f99597102bfb` | fix(ohos): export the entry HAP from the unsigned app |
+| `d104b913d632d7fedf102ec09d6b44f349000be5` | feat(rollout): ship the JSON guides and unsigned OHOS package pair |
+
+### Testing
+
+- [OK] GitHub PR run 46830756130 and main merge run 46843638995 succeeded. PR verify passed 24 packaging checks and 124 Flutter tests.
+
+### Status
+
+[OK] **Completed**
+
+### Next Steps
+
+- Implement the JSON cross-app contract frozen at 8be1e97651bd7a3ebd64e1ef2018bd5328b8ee5c.
