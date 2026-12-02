@@ -55,7 +55,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          python tool/ci/run_logged.py python-syntax -- python -m compileall -q tool/ci .github/actions/setup-ohos
+          python tool/ci/run_logged.py python-syntax -- python -m compileall -q tool/ci .github/actions/setup-ohos .trellis/scripts .codex/hooks
           python tool/ci/run_logged.py packaging-tests -- python -m unittest discover -s tool/ci -p 'test_*.py' -v
           python tool/ci/run_logged.py chinese-docs -- python scripts/ste-lint-zh.py docs/README.zh-CN.md docs/README.zh-TW.md
           python tool/ci/run_logged.py native-prepare -- python tool/ci/native_dependencies.py --target linux --phase prepare
