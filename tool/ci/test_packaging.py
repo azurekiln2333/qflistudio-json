@@ -230,10 +230,13 @@ class PackagingTests(unittest.TestCase):
             with self.subTest(extra=str(extra[0])), self.assertRaises(ohos.PackageError):
                 ohos.inspect_pair(self.pair(app=app_bytes(good, extras=[extra])))
         encrypted = bytearray(app_bytes(good))
-        # Set the encrypted flag in the actual central-directory member header.
-        offset = encrypted.index(b"PK\x01\x02")
-        flags = struct.unpack_from("<H", encrypted, offset + 8)[0]
-        struct.pack_into("<H", encrypted, offset + 8, flags | 1)
+        # Nested HAP bytes also contain ZIP headers. Find the outer APP central
+        # directory through its own EOCD instead of matching an embedded HAP.
+        eocd = encrypted.rfind(b"PK\x05\x06")
+        directory = struct.unpack_from("<I", encrypted, eocd + 16)[0]
+        self.assertEqual(encrypted[directory:directory + 4], b"PK\x01\x02")
+        flags = struct.unpack_from("<H", encrypted, directory + 8)[0]
+        struct.pack_into("<H", encrypted, directory + 8, flags | 1)
         with self.assertRaisesRegex(ohos.PackageError, "encrypted-ohos-member"):
             ohos.inspect_pair(self.pair(app=bytes(encrypted)))
 

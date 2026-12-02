@@ -137,5 +137,22 @@ packaging source defect in the final reviewed snapshot.
    HAP-only workflow and failed after iOS cancellation and the all-six prerequisite
    failure. It does not validate APP and must not be cited as APP success.
 
-Status: READY for lead integration, not accepted for release. Packaging writes
-freeze at this handoff. Resume only on an explicit lead finding or cloud failure.
+### CI fixture follow-up: READY, frozen
+
+Run `46792501759`, job `143158302425`, tested source `f0c0555901ce7ee3e515e0bf44b01c2e1f4d070c`.
+Sixteen of 17 packaging unittest methods passed. The remaining encrypted-member
+fixture raised `BadZipFile: Bad CRC-32 for file 'entry-default.hap'` before it
+reached the expected rejection. This was a fixture bug, not a production-check
+failure: the outer APP's first `PK\\x01\\x02` search matched a central-directory
+signature embedded inside the stored nested HAP, then changed those HAP bytes.
+
+The fixture now locates the outer APP EOCD with `rfind(PK\\x05\\x06)`, reads the
+outer central-directory offset from that EOCD, asserts the signature at that
+offset, and flips the encryption flag in that entry's actual header. It retains
+the exact `encrypted-ohos-member` assertion. Production validation is unchanged.
+No local test, lint, build, install, package or download ran. No Git mutation ran.
+
+READY for lead commit/push. Freeze after this source snapshot. The lead must rerun
+the unittest job on the exact new SHA; no passing result is claimed yet.
+The cross-app toolchain research assignment is paused and its existing dirty
+files remain untouched. Resume it only after the lead closes this CI fix.
