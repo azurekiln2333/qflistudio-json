@@ -66,6 +66,12 @@ mismatches, native ELF/CA/ABI changes, provenance, checksums and manifest drift.
 Synthetic fixtures establish helper behavior. A real six-platform PR workflow
 must also pass before merge. Keep build/test workflows PR-triggered.
 
+When mutating an outer APP ZIP header in a fixture, locate its EOCD first and
+read the central-directory offset from EOCD + 16. Assert the central-header
+signature before changing the flag at header + 8. A first-signature search
+can select a header inside the stored HAP and corrupt its CRC. Keep the precise
+`encrypted-ohos-member` assertion so an unrelated ZIP error cannot pass.
+
 ## 7. Wrong versus correct
 
 Wrong: checking only an artifact filename, or interpreting an unsigned package
