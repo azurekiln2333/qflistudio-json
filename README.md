@@ -22,13 +22,12 @@ The Tools page includes 16 local data tools.
 
 ## Platforms
 
-The linked published release is a prerelease, not a stable release: [GitHub Releases](https://github.com/azurekiln2333/qflistudio-json/releases/tag/cloud-1e144e2423d6-45912230227-1).
+Download the published prerelease from [GitHub Releases](https://github.com/azurekiln2333/qflistudio-json/releases/tag/cloud-1e144e2423d6-45912230227-1).
 
 - Android: ARM64, ARMv7, and x86_64 APKs.
 - Windows: x64 installer and portable ZIP.
 - Linux: x64 Debian package and archive.
 - macOS: universal disk image and archive for Intel and Apple silicon.
-- iOS and HarmonyOS (OHOS): developer builds.
 
 ## Getting started
 
