@@ -6,9 +6,13 @@
   `qflistudio-next` revision `b0cd70cc0a6a08c437032249c9b1980d25a6b089`.
 - The source `.trellis/.version` is `0.6.17`. The source script tree is
   `ce00489eb19a53edb0b53996418802f34f2669fb`.
-- Each restored file has the same Git blob ID as its immutable source file.
-  The copy used `git archive` restricted to `.trellis/scripts/`, followed by
-  extraction of text source. No runtime directories, bytecode or caches were copied.
+- Every restored source file has the same Git blob ID as its immutable source
+  file. The copy used `git archive` restricted to `.trellis/scripts/`, which
+  excludes ignored files, and extraction of tracked text source.
+- Task activation generated local `__pycache__` bytecode after restoration.
+  Commit `90dfaf8` accidentally included 13 bytecode files. Commit `0828b43`
+  removed those files from the Git index with exact `git rm --cached` paths and
+  preserved their local copies. The `.gitignore` rules below prevent recurrence.
 - The source archive remains in the approved Temp restoration directory.
   Its SHA-256 is
   `6386784d3f6e31fff720b6fe9e852a4921b1af6509fa6830ce840f6dc7a5d9c8`.
@@ -18,11 +22,38 @@
 - Lead owns task activation and commits. This worker did not edit `task.json`
   or `.trellis/workflow.md`, switch branches, commit or push.
 
+## JSON-specific index and guide handoff
+
+- Added `.trellis/spec/frontend/index.md` from `lib/main.dart`, the JSON product
+  modules, and their focused integration/unit tests. The index links the
+  existing root `json-offline.md` and the new frontend workspace contract.
+- Added `.trellis/spec/frontend/json-workspace.md` from `jsonProfile` and the
+  real Home/editor reconstruction fixture in `test/json_named_workspace_test.dart`.
+  The requested path did not exist in this checkout; coordinator `w6Q:p1`
+  confirmed that this source-derived file belongs to this worker and that
+  `json-offline.md` is the existing root contract.
+- Added `.trellis/spec/backend/index.md` from the producer, native verifier,
+  finalizer, staging, all-six and publication helpers. It links the existing
+  `cloud-only.md` and `backend/unsigned-packages.md` contracts.
+- Added `.trellis/spec/guides/index.md` and
+  `.trellis/spec/guides/cloud-workflow.md` from the PR workflow and exact
+  artifact gates. All relative links target the existing or newly added spec
+  files; the three lead-owned specs remain unchanged.
+- Corrected the `.trellis/config.yaml` policy comment to link to the existing
+  `spec/cloud-only.md`. The setting remains `session_auto_commit: false`.
+- `.gitignore` covers `*.py[cod]`, `__pycache__/`, generated platform/build
+  outputs and `.trellis/.runtime/`. Durable `.agents/`, `.codex/`, Trellis
+  scripts, specs, tasks, config, version, template hashes and workspace journal
+  remain trackable. `.trellis/.gitignore` separately excludes runtime pointers,
+  session state and Python bytecode.
+- This handoff records source inspection only. No local build, test, analysis,
+  lint, dependency installation, restore, package generation, commit or push ran.
+  The lead owns exact staging and commits.
+
 ## Remaining integration review
 
-Review the pre-existing `.agents/`, `.codex/`, `.trellis/.version` and template
-hashes before adopting them. Restore project configuration and runtime agent
-text from the same reference. Retain the JSON/offline and cloud-only contracts.
-Add layer indexes from JSON source rather than copying next's product specs.
-Track durable integration text and ignore machine/session state, secrets and
-build outputs. Preserve user icon sources and all other workers' changes.
+The lead's whole-branch review, GitHub Actions validation, commit and push remain
+pending. Preserve all concurrent workflow/packaging edits and local caches. The
+pre-existing restoration archives stay in
+`E:\MyNewProjects\Temp\qflistudio-json-trellis-restore-20261202`; no new
+worktree or temporary file was created for this review.

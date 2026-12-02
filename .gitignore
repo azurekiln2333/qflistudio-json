@@ -1,7 +1,9 @@
 # Miscellaneous
 *.class
 *.log
-*.pyc
+# Local project scripts; source and durable task files remain tracked.
+*.py[cod]
+__pycache__/
 *.swp
 .DS_Store
 .atom/
@@ -69,7 +71,8 @@ app.*.map.json
 # Native language runtime build output
 **/native/build/
 
-# Local AI/editor tool state; project instructions remain tracked in .agents/.trellis.
+# Local Trellis/agent runtime metadata. Durable workflow, specs, tasks and the
+# Codex journal are tracked. Developer identity and runtime state stay local.
 /.agent/
 /.claude/
 /.codebuddy/
@@ -80,17 +83,9 @@ app.*.map.json
 /.workbuddy-ai/
 /.zcode/
 
-# Local Trellis/agent runtime metadata. Durable workflow, specs, tasks and the
-# codex journal are tracked. Developer identity and runtime state stay local.
-/.agents/
+# Local Trellis runtime state. Durable workflow integrations, project config,
+# scripts, agents, template hashes, specs, tasks and journals stay tracked.
 /.dsh/
-/.trellis/.gitignore
-/.trellis/.template-hashes.json
-/.trellis/.version
-/.trellis/agents/
-/.trellis/config.yaml
-/.trellis/scripts/
-/.trellis/tasks/00-bootstrap-guidelines/
 /.trellis/.developer
 /.trellis/.runtime/
 !/.trellis/tasks/*/research/local-preserved/**
