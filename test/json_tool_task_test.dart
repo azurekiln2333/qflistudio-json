@@ -251,7 +251,7 @@ void main() {
       calls++;
       return _sharedSuccess(formattedBytes: _utf8('{}'));
     });
-    final source = jsonEncode('林' * (JsonToolchainAdapter.maximumInputBytes ~/ 3));
+    final source = jsonEncode('林' * (JsonToolchainAdapter.maximumInputBytes ~/ 3 + 1));
     expect(source.length, lessThan(JsonWorkbench.maximumLength));
     await expectLater(
       startShared(source: source).result,
