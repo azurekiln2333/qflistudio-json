@@ -194,6 +194,18 @@ void _expectArtifact(Directory directory, List<int> expected) {
   if (!Platform.isWindows) expect(file.statSync().mode & 0x1ff, 0x180);
 }
 
+void _workerTest(
+  String description,
+  Future<void> Function() body, {
+  Object? skip,
+}) {
+  test(
+    description,
+    body,
+    skip: skip,
+  );
+}
+
 void main() {
   late String runtime;
   late String workerEntry;
@@ -281,7 +293,7 @@ void main() {
   }
 
   group('private worker subprocess', () {
-    test('validate returns only semantics and leaves all input files unchanged', () async {
+    _workerTest('validate returns only semantics and leaves all input files unchanged', () async {
       const source = '{"text":"你好😀","uri":"https://example.invalid","items":[true,null]}';
       final bytes = _bytes(source);
       final original = Uint8List.fromList(bytes);
@@ -305,7 +317,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('format publishes exact complete bytes without a newline, then replies', () async {
+    _workerTest('format publishes exact complete bytes without a newline, then replies', () async {
       const source = '{"z":[true,null],"text":"你好😀","id":9007199254740993}';
       const expected = '{\n'
           '  "z": [\n'
@@ -331,7 +343,7 @@ void main() {
       expect(result.output.length, lessThan(100));
     });
 
-    test('scalar, BOM and surrogate operations match the product engine', () async {
+    _workerTest('scalar, BOM and surrogate operations match the product engine', () async {
       var index = 0;
       for (final source in [
         'null',
@@ -374,7 +386,7 @@ void main() {
       _expectArtifact(output, _bytes('null'));
     });
 
-    test('syntax, escaped duplicate and number failures retain exact diagnostics', () async {
+    _workerTest('syntax, escaped duplicate and number failures retain exact diagnostics', () async {
       for (final source in [
         '',
         '[1,]',
@@ -400,7 +412,7 @@ void main() {
       }
     });
 
-    test('problem ranges preserve CRLF, same-line UTF-16 and EOF coordinates', () async {
+    _workerTest('problem ranges preserve CRLF, same-line UTF-16 and EOF coordinates', () async {
       for (final source in [
         '{"emoji":"😀",\r\n "name" true}',
         '{"emoji":"😀", "name" true}',
@@ -419,7 +431,7 @@ void main() {
       }
     });
 
-    test('malformed UTF-8 has exit 2 and no fabricated source position', () async {
+    _workerTest('malformed UTF-8 has exit 2 and no fabricated source position', () async {
       for (final source in [
         [0xff, 0xfe],
         [0xc3, 0x28],
@@ -440,7 +452,7 @@ void main() {
       }
     });
 
-    test('stdin waits for EOF and never reads input.txt or a valid prefix', () async {
+    _workerTest('stdin waits for EOF and never reads input.txt or a valid prefix', () async {
       File(p.join(project.path, 'input.txt')).writeAsStringSync('null');
       final running = await start(action: 'format');
       running.process.stdin.add(_bytes('{"value":"😀"}'));
@@ -459,7 +471,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('UTF-8 sequences split across writes are retained as raw bytes', () async {
+    _workerTest('UTF-8 sequences split across writes are retained as raw bytes', () async {
       const source = '{"text":"你好😀"}';
       final bytes = _bytes(source);
       final running = await start(action: 'format');
@@ -472,7 +484,7 @@ void main() {
       _expectArtifact(output, _bytes(JsonWorkbench.inspect(source).formatted));
     });
 
-    test('exact 2 MiB input is accepted without putting the document in stdout', () async {
+    _workerTest('exact 2 MiB input is accepted without putting the document in stdout', () async {
       const cap = JsonToolchainAdapter.maximumInputBytes;
       expect(cap, 2097152);
       final bytes = _bytes('"${'x' * (cap - 2)}"');
@@ -485,7 +497,7 @@ void main() {
       _expectArtifact(output, bytes);
     });
 
-    test('byte overflow wins over malformed UTF-8 and still consumes to EOF', () async {
+    _workerTest('byte overflow wins over malformed UTF-8 and still consumes to EOF', () async {
       final source = Uint8List(JsonToolchainAdapter.maximumInputBytes + 1);
       source[0] = 0xff;
       final running = await start(action: 'format');
@@ -507,7 +519,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('byte cap is not replaced by a UTF-16 input-length check', () async {
+    _workerTest('byte cap is not replaced by a UTF-16 input-length check', () async {
       final source = '"${'界' * 700000}"';
       expect(source.length, lessThan(JsonWorkbench.maximumLength));
       final bytes = _bytes(source);
@@ -516,7 +528,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('depth and node budgets keep the product refusal and create no output', () async {
+    _workerTest('depth and node budgets keep the product refusal and create no output', () async {
       for (final source in [
         '${'[' * 128}0${']' * 128}',
         '[${List.filled(49999, '0').join(',')}]',
@@ -544,7 +556,7 @@ void main() {
       }
     });
 
-    test('format expansion exits 4 with valid true and never a partial artifact', () async {
+    _workerTest('format expansion exits 4 with valid true and never a partial artifact', () async {
       final source = '${'[' * 100}'
           '[${List.filled(15000, '"${'x' * 100}"').join(',')}]'
           '${']' * 100}';
@@ -562,7 +574,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('complete diagnostic at the protocol byte boundary is not truncated', () async {
+    _workerTest('complete diagnostic at the protocol byte boundary is not truncated', () async {
       String sourceFor(int length) {
         final key = 'x' * length;
         return '{"$key":0,"$key":1}';
@@ -610,7 +622,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('UTF-8 diagnostic overflow is internal even below 64 Ki UTF-16 units', () async {
+    _workerTest('UTF-8 diagnostic overflow is internal even below 64 Ki UTF-16 units', () async {
       final key = '界' * 12000;
       final source = '{"$key":0,"$key":1}';
       final semantic = jsonEncode(
@@ -631,7 +643,7 @@ void main() {
       }
     });
 
-    test('accepts only the two exact options, once each, in either order', () async {
+    _workerTest('accepts only the two exact options, once each, in either order', () async {
       final reversed = await run(_bytes('null'), arguments: [
         '--output-dir', output.path, '--action', 'validate',
       ]);
@@ -662,7 +674,7 @@ void main() {
       }
     });
 
-    test('requires an existing empty directory and never creates parent paths', () async {
+    _workerTest('requires an existing empty directory and never creates parent paths', () async {
       final absent = p.join(root.path, 'missing', 'output');
       final ordinaryFile = File(p.join(root.path, 'not-a-directory'))
         ..writeAsStringSync('preserve');
@@ -677,7 +689,7 @@ void main() {
       _expectEmpty(output);
     });
 
-    test('does not overwrite, remove or import an existing artifact or extra file', () async {
+    _workerTest('does not overwrite, remove or import an existing artifact or extra file', () async {
       final existing = File(p.join(output.path, _artifactName))
         ..writeAsStringSync('preserve exact existing bytes');
       final extra = File(p.join(output.path, 'unexpected'))
@@ -691,7 +703,7 @@ void main() {
       }
     });
 
-    test('concurrent exclusive publication cannot overwrite the winning file', () async {
+    _workerTest('concurrent exclusive publication cannot overwrite the winning file', () async {
       final first = await start(action: 'format');
       final second = await start(action: 'format');
       const firstSource = '{"winner":"first"}';
@@ -707,7 +719,7 @@ void main() {
       _expectInternal(results.singleWhere((result) => result.code == 70));
     });
 
-    test('rejects output links without changing the target', () async {
+    _workerTest('rejects output links without changing the target', () async {
       final target = File(p.join(root.path, 'target'))..writeAsStringSync('keep');
       final link = Link(p.join(output.path, _artifactName))..createSync(target.path);
       _expectInternal(await run(const [], action: 'format'));
@@ -721,7 +733,7 @@ void main() {
       expect(target.readAsStringSync(), 'keep');
     }, skip: Platform.isWindows);
 
-    test('refuses a non-0600 file before writing any source-derived bytes', () async {
+    _workerTest('refuses a non-0600 file before writing any source-derived bytes', () async {
       for (final mask in ['0022', '0777']) {
         final result = await run(
           _bytes('{"secret":"must remain private"}'),
@@ -734,7 +746,7 @@ void main() {
       }
     }, skip: Platform.isWindows);
 
-    test('fixed staged worker uses relative trusted imports, not project code', () async {
+    _workerTest('fixed staged worker uses relative trusted imports, not project code', () async {
       final bundle = Directory(p.join(root.path, 'assets', 'worker'))
         ..createSync(recursive: true);
       final originals = <String, List<int>>{};
@@ -776,3 +788,4 @@ void main() {
     });
   }, timeout: const Timeout(Duration(minutes: 2)));
 }
+
