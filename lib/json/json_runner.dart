@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:path/path.dart' as p;
@@ -7,10 +9,24 @@ import 'package:qfli_studio_core/services/studio_profile.dart';
 import 'package:qfli_studio_core/terminal/shell/command_parser.dart';
 import 'package:qfli_studio_core/terminal/shell/sandbox_shell_backend.dart';
 
+import 'json_shared_execution.dart';
+import 'json_toolchain_adapter.dart';
 import 'json_workbench.dart';
 
+typedef JsonSharedTaskStarter = JsonSharedTask Function({
+  required JsonToolchainAction action,
+  required Uint8List sourceBytes,
+});
+
 class JsonRunner implements ProgramRunner {
-  const JsonRunner();
+  const JsonRunner() : _startShared = null;
+
+  @visibleForTesting
+  const JsonRunner.withSharedExecution(JsonSharedTaskStarter startShared)
+    : _startShared = startShared;
+
+  final JsonSharedTaskStarter? _startShared;
+
   @override
   Future<ProgramRunResult?> run({
     required String projectPath,
@@ -19,17 +35,33 @@ class JsonRunner implements ProgramRunner {
     if (p.extension(entryFile).toLowerCase() != '.json') return null;
     try {
       final root = await Directory(projectPath).resolveSymbolicLinks();
-      final file = File(entryFile);
-      final resolved = await file.resolveSymbolicLinks();
+      final resolved = await File(entryFile).resolveSymbolicLinks();
       if (!p.isWithin(root, resolved)) {
         return _result('JSON 校验', '', '文件不在当前项目内', kProgramNotRunExitCode);
       }
+      final file = File(resolved);
       if (await file.length() > JsonWorkbench.maximumLength) {
         return _result('JSON 校验', '', '文件超过 2 MiB 校验上限', 1);
       }
+      final sourceBytes = await file.readAsBytes();
+      if (sourceBytes.length > JsonWorkbench.maximumLength) {
+        return _result('JSON 校验', '', '文件超过 2 MiB 校验上限', 1);
+      }
+      final startShared = _sharedStarter(_startShared);
+      if (startShared != null) {
+        final task = startShared(
+          action: JsonToolchainAction.format,
+          sourceBytes: sourceBytes,
+        );
+        return _SharedRun(
+          task,
+          title: 'JSON 校验与预览',
+          output: (result) async => result.formattedText,
+        ).result;
+      }
       final String source;
       try {
-        source = utf8.decode(await file.readAsBytes());
+        source = utf8.decode(sourceBytes);
       } on FormatException catch (e) {
         return _result('JSON 校验', '', '文件不是有效 UTF-8：${e.message}', 1);
       }
@@ -44,9 +76,111 @@ class JsonRunner implements ProgramRunner {
         '无法读取文件：${e.message}',
         kProgramNotRunExitCode,
       );
+    } on JsonSharedException catch (e) {
+      return _result('JSON 校验', '', e.message, _sharedExitCode(e));
     } on FormatException catch (e) {
       return _result('JSON 校验', '', e.message, 1);
     }
+  }
+}
+
+JsonSharedTaskStarter? _sharedStarter(JsonSharedTaskStarter? injected) {
+  if (injected != null) return injected;
+  if (!JsonSharedExecution.isSupportedPlatform) return null;
+  return JsonSharedExecution.start;
+}
+
+int _sharedExitCode(JsonSharedException error) => switch (error.code) {
+  'toolchain_unavailable' => kProgramNotRunExitCode,
+  'cancelled' => 130,
+  'timeout' => 124,
+  _ => 1,
+};
+
+String _sharedDiagnostic(JsonSharedResult result) => result.problems.isEmpty
+    ? result.diagnosticText
+    : result.problems
+          .map((problem) => JsonProblem(
+            problem.message,
+            problem.startOffset,
+            problem.line,
+            problem.column,
+          ))
+          .join('\n');
+
+/// Attach the task result before returning streams so cancellation can reach
+/// preparation, execution and cleanup without waiting for semantic output.
+class _SharedRun {
+  _SharedRun(
+    this._task, {
+    required String title,
+    required Future<String> Function(JsonSharedResult) output,
+  }) {
+    result = ProgramRunResult(
+      title: title,
+      stdout: _stdout.stream,
+      stderr: _stderr.stream,
+      exitCode: _exitCode.future,
+      cancel: _cancel,
+    );
+    unawaited(_receive(output));
+  }
+
+  final JsonSharedTask _task;
+  final _stdout = StreamController<String>();
+  final _stderr = StreamController<String>();
+  final _exitCode = Completer<int>();
+  late final ProgramRunResult result;
+  bool _cancelRequested = false;
+
+  Future<void> _cancel() {
+    _cancelRequested = true;
+    return _task.cancel();
+  }
+
+  Future<void> _receive(
+    Future<String> Function(JsonSharedResult) output,
+  ) async {
+    var code = 1;
+    try {
+      final response = await _task.result;
+      if (_cancelRequested) {
+        code = 130;
+      } else if (!response.succeeded) {
+        _addLines(_stderr, _sharedDiagnostic(response));
+      } else {
+        final text = await output(response);
+        if (_cancelRequested) {
+          code = 130;
+        } else {
+          _addLines(_stdout, text);
+          code = 0;
+        }
+      }
+    } on JsonSharedException catch (error) {
+      code = _sharedExitCode(error);
+      if (!_cancelRequested) _addLines(_stderr, error.message);
+    } on Object catch (error) {
+      if (!_cancelRequested) {
+        _addLines(
+          _stderr,
+          error is FormatException ? error.message : '$error',
+        );
+      }
+    } finally {
+      // Closing a single-subscription stream waits for its listener. The exit
+      // future must also work for callers that read it before the streams.
+      unawaited(_stdout.close());
+      unawaited(_stderr.close());
+      _exitCode.complete(code);
+    }
+  }
+}
+
+void _addLines(StreamController<String> controller, String text) {
+  if (text.isEmpty) return;
+  for (final line in const LineSplitter().convert(text)) {
+    controller.add(line);
   }
 }
 
@@ -68,7 +202,20 @@ ProgramRunResult _result(String title, String output, String error, int code) =>
 Future<bool> jsonTerminalCommand(
   SandboxShellBackend backend,
   String command,
-) async {
+) => _jsonTerminalCommand(backend, command);
+
+@visibleForTesting
+Future<bool> jsonTerminalCommandWithSharedExecution(
+  SandboxShellBackend backend,
+  String command, {
+  required JsonSharedTaskStarter startShared,
+}) => _jsonTerminalCommand(backend, command, startShared: startShared);
+
+Future<bool> _jsonTerminalCommand(
+  SandboxShellBackend backend,
+  String command, {
+  JsonSharedTaskStarter? startShared,
+}) async {
   final parsed = CommandParser.tokenize(
     command,
     escapePolicy: EscapePolicy.backslashLiteral,
@@ -111,6 +258,41 @@ Future<bool> jsonTerminalCommand(
       if (await file.length() > JsonWorkbench.maximumLength) {
         throw const FormatException('文件超过 2 MiB 上限');
       }
+      final shared = _sharedStarter(startShared);
+      if (shared != null && (operation == 'check' || operation == 'format')) {
+        final sourceBytes = await file.readAsBytes();
+        if (sourceBytes.length > JsonWorkbench.maximumLength) {
+          throw const FormatException('文件超过 2 MiB 上限');
+        }
+        final task = shared(
+          action: operation == 'check'
+              ? JsonToolchainAction.validate
+              : JsonToolchainAction.format,
+          sourceBytes: sourceBytes,
+        );
+        final run = _SharedRun(
+          task,
+          title: 'JSON',
+          output: (result) async {
+            if (operation == 'format') return result.formattedText;
+            // Preserve the existing count as editor metadata only. Shared
+            // execution above is the sole authority for validation success.
+            final inspection = await compute(
+              JsonWorkbench.inspect,
+              utf8.decode(sourceBytes, allowMalformed: false),
+            );
+            return 'JSON 有效：${inspection.nodes.length} 个节点';
+          },
+        ).result;
+        await backend.runStreams(
+          title: run.title,
+          stdout: run.stdout,
+          stderr: run.stderr,
+          exitCode: run.exitCode,
+          cancel: run.cancel,
+        );
+        return true;
+      }
       final source = await file.readAsString();
       final inspection = await compute(JsonWorkbench.inspect, source);
       if (!inspection.valid) {
@@ -133,6 +315,9 @@ Future<bool> jsonTerminalCommand(
         }),
       };
     }
+  } on JsonSharedException catch (e) {
+    error = e.message;
+    code = _sharedExitCode(e);
   } on FormatException catch (e) {
     error = e.message;
     code = 1;
