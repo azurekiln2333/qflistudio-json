@@ -202,6 +202,7 @@ void _workerTest(
   test(
     description,
     body,
+    timeout: const Timeout(Duration(minutes: 2)),
     skip: skip,
   );
 }
@@ -786,6 +787,6 @@ void main() {
         );
       }
     });
-  }, timeout: const Timeout(Duration(minutes: 2)));
+  });
 }
 
