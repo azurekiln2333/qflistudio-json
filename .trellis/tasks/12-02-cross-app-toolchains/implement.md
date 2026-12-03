@@ -1,6 +1,6 @@
 # Execution and verification
 
-Contract: Next revision 1 amendment 4 at `bd9a9e5fd29ed2fbdaef3309efb719ea43fcbfcd`. Use [the current receipt](research/amendments-2-4.md) for source identities, ownership and the current runtime-provenance question. Contract pins and green implementation pins are separate inputs.
+Contract: Next revision 1 amendment 5 at `67b384e0be946af43796852ceb920f15ee0b5c42`. Use [the current receipt](research/amendment-5-and-diagnostics.md) for source identities and the existing diagnostics artifact mapping. Contract pins and green implementation pins are separate inputs. The [amendments 2–4 receipt](research/amendments-2-4.md) retains ownership and the unresolved runtime-provenance question.
 
 1. Implement the shared JSON validate/format operation. Reuse the existing workbench parser and match current behavior for duplicate keys, Unicode, malformed UTF-8, number precision, depth, node limits, file limits and exact formatted output.
 2. Implement the trusted worker, real Android PIE driver, runtime preparation and independent extension packaging module. Integrate the same generated runtime/worker payloads into product execution. Compare both APK inventories per ABI and test editor/worker parity, action routing, output and cancellation on GitHub.
