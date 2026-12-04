@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
@@ -14,6 +15,56 @@ import 'json_toolchain_adapter.dart';
 /// execution request. Native failures do not fall back to that parser.
 abstract final class JsonSharedExecution {
   static bool get isSupportedPlatform => Platform.isAndroid;
+  static const _channel = MethodChannel('qfli_json/shared_worker');
+
+  static Future<bool> usesSharedProduct() async {
+    if (!isSupportedPlatform) return false;
+    return resolveAndroidProductRoute(Abi.current());
+  }
+
+  // The host checks the VM's process ABI against the actual installed library.
+  @visibleForTesting
+  static Future<bool> resolveAndroidProductRoute(Abi abi) async {
+    final processAbi = switch (abi) {
+      Abi.androidArm => 'armeabi-v7a',
+      Abi.androidArm64 => 'arm64-v8a',
+      Abi.androidX64 => 'x86_64',
+      _ => throw const JsonSharedException(
+        'abi_unsupported',
+        'Unsupported Android process ABI.',
+      ),
+    };
+    try {
+      final route = await _channel.invokeMethod<Object?>(
+        'resolveProductRoute',
+        {'processAbi': processAbi},
+      ).timeout(
+        const Duration(seconds: 5),
+        onTimeout: () => throw const JsonSharedException(
+          'timeout',
+          'JSON product route selection timed out.',
+        ),
+      );
+      return switch (route) {
+        'legacy-product' => false,
+        'shared-product' => true,
+        _ => throw const JsonSharedException(
+          'protocol_error',
+          'The Android host returned an invalid JSON product route.',
+        ),
+      };
+    } on MissingPluginException {
+      throw const JsonSharedException(
+        'toolchain_unavailable',
+        'The Android JSON product host is not installed.',
+      );
+    } on PlatformException catch (error) {
+      throw JsonSharedException(
+        error.code,
+        error.message ?? 'Could not verify the Android JSON product ABI.',
+      );
+    }
+  }
 
   static JsonSharedTask start({
     required JsonToolchainAction action,
@@ -30,7 +81,7 @@ abstract final class JsonSharedExecution {
       action: action,
       sourceBytes: sourceBytes,
       timeout: timeout,
-      channel: const MethodChannel('qfli_json/shared_worker'),
+      channel: _channel,
     );
   }
 }

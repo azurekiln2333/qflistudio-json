@@ -142,7 +142,7 @@ class JsonOperationTask {
     String source, [
     String second = '',
     Duration timeout = const Duration(seconds: 5),
-  ]) : this._(operation, source, second, timeout, null);
+  ]) : this._(operation, source, second, timeout, null, null);
 
   @visibleForTesting
   JsonOperationTask.withSharedFormatTaskFactory(
@@ -151,12 +151,14 @@ class JsonOperationTask {
     String second = '',
     Duration timeout = const Duration(seconds: 5),
     required JsonSharedFormatTaskFactory sharedFormatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
   }) : this._(
          operation,
          source,
          second,
          timeout,
          sharedFormatTaskFactory,
+         usesSharedProduct,
        );
 
   JsonOperationTask._(
@@ -165,6 +167,7 @@ class JsonOperationTask {
     String second,
     Duration timeout,
     JsonSharedFormatTaskFactory? sharedFormatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
   ) {
     _subscription = _port.listen((message) {
       if (message is (bool, String)) {
@@ -179,32 +182,15 @@ class JsonOperationTask {
     });
     _timer = Timer(timeout, _onTimeout);
 
-    final useSharedFormatter =
-        operation == JsonOperation.format &&
+    if (operation == JsonOperation.format &&
         (sharedFormatTaskFactory != null ||
-            JsonSharedExecution.isSupportedPlatform);
-    if (useSharedFormatter) {
-      if (source.length > JsonWorkbench.maximumLength ||
-          second.length > JsonWorkbench.maximumLength) {
-        _fail('输入超过 2 Mi 字符上限');
-        return;
-      }
-      try {
-        final sourceBytes = Uint8List.fromList(utf8.encode(source));
-        _sharedTask =
-            sharedFormatTaskFactory?.call(sourceBytes, timeout) ??
-            JsonSharedExecution.start(
-              action: JsonToolchainAction.format,
-              sourceBytes: sourceBytes,
-              timeout: timeout,
-            );
-        unawaited(_startShared(_sharedTask!));
-      } on Object catch (error) {
-        _fail(_errorMessage(error));
-      }
-      return;
+            JsonSharedExecution.isSupportedPlatform)) {
+      unawaited(
+        _format(source, second, timeout, sharedFormatTaskFactory, usesSharedProduct),
+      );
+    } else {
+      unawaited(_start(operation, source, second));
     }
-    unawaited(_start(operation, source, second));
   }
 
   final _completion = Completer<String>();
@@ -216,6 +202,42 @@ class JsonOperationTask {
   Future<void>? _cancellation;
   bool _sharedCancelRequested = false;
   Future<String> get result => _completion.future;
+
+  Future<void> _format(
+    String source,
+    String second,
+    Duration timeout,
+    JsonSharedFormatTaskFactory? factory,
+    Future<bool> Function()? resolveRoute,
+  ) async {
+    try {
+      final shared = (factory != null && resolveRoute == null) ||
+          await (resolveRoute ?? JsonSharedExecution.usesSharedProduct)();
+      // Cancellation or the deadline can settle this task while the host
+      // identifies the installed product. Neither backend has started yet.
+      if (_completion.isCompleted) return;
+      if (!shared) {
+        await _start(JsonOperation.format, source, second);
+        return;
+      }
+      if (source.length > JsonWorkbench.maximumLength ||
+          second.length > JsonWorkbench.maximumLength) {
+        _fail('输入超过 2 Mi 字符上限');
+        return;
+      }
+      final bytes = Uint8List.fromList(utf8.encode(source));
+      final task = factory?.call(bytes, timeout) ??
+          JsonSharedExecution.start(
+            action: JsonToolchainAction.format,
+            sourceBytes: bytes,
+            timeout: timeout,
+          );
+      _sharedTask = task;
+      await _startShared(task);
+    } on Object catch (error) {
+      _fail(_errorMessage(error));
+    }
+  }
 
   Future<void> _start(
     JsonOperation operation,

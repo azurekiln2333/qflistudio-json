@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -258,6 +259,69 @@ void main() {
       );
     }
   });
+
+  test('resolveProductRoute sends only the actual process ABI', () async {
+    final calls = <MethodCall>[];
+    String route = 'legacy-product';
+    host((call) async {
+      calls.add(call);
+      return route;
+    });
+    for (final (abi, name) in [
+      (Abi.androidArm, 'armeabi-v7a'),
+      (Abi.androidArm64, 'arm64-v8a'),
+      (Abi.androidX64, 'x86_64'),
+    ]) {
+      expect(await JsonSharedExecution.resolveAndroidProductRoute(abi), isFalse);
+      expect(calls.last.method, 'resolveProductRoute');
+      expect(calls.last.arguments, {'processAbi': name});
+    }
+    route = 'shared-product';
+    expect(await JsonSharedExecution.resolveAndroidProductRoute(Abi.androidX64), isTrue);
+    await expectLater(
+      JsonSharedExecution.resolveAndroidProductRoute(Abi.androidIA32),
+      throwsA(_error('abi_unsupported')),
+    );
+    expect(calls, hasLength(4));
+  });
+
+  test('route lookup errors cannot select app-local execution', () async {
+    Future<bool> resolve() => JsonSharedExecution.resolveAndroidProductRoute(Abi.androidArm64);
+    for (final invalid in [null, true, '', 'legacy', {'route': 'legacy-product'}]) {
+      host((_) async => invalid);
+      await expectLater(resolve(), throwsA(_error('protocol_error')));
+    }
+    host((_) async => throw PlatformException(code: 'abi_unsupported'));
+    await expectLater(resolve(), throwsA(_error('abi_unsupported')));
+    host(null);
+    await expectLater(resolve(), throwsA(_error('toolchain_unavailable')));
+  });
+
+  for (final lateRoute in ['legacy-product', 'shared-product']) {
+    testWidgets('route lookup times out before a late $lateRoute response', (tester) async {
+      final reply = Completer<Object?>();
+      final calls = <MethodCall>[];
+      host((call) {
+        calls.add(call);
+        return reply.future;
+      });
+      final route = JsonSharedExecution.resolveAndroidProductRoute(Abi.androidArm64);
+      var settled = false;
+      unawaited(route.then(
+        (_) => settled = true,
+        onError: (Object _) => settled = true,
+      ));
+      final failure = expectLater(route, throwsA(_error('timeout')));
+      await tester.pump(const Duration(milliseconds: 4999));
+      expect(settled, isFalse);
+      await tester.pump(const Duration(milliseconds: 1));
+      await failure;
+      expect(settled, isTrue);
+      reply.complete(lateRoute);
+      await tester.pump();
+      expect(calls.map((call) => call.method), ['resolveProductRoute']);
+    });
+  }
 
   test('cancel follows execute and waits for the host cleanup reply', () async {
     final execution = Completer<Object?>();

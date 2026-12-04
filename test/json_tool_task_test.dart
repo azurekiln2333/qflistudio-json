@@ -146,6 +146,54 @@ void main() {
     expect(factoryCalls, 0);
   });
 
+  test('legacy product format preserves text above the shared UTF-8 cap', () async {
+    final text = '"${'界' * 700000}"';
+    var selections = 0;
+    final task = JsonOperationTask.withSharedFormatTaskFactory(
+      JsonOperation.format,
+      text,
+      usesSharedProduct: () async {
+        selections++;
+        return false;
+      },
+      sharedFormatTaskFactory: (_, _) => throw StateError('unexpected shared launch'),
+    );
+    expect(await task.result, text);
+    expect(selections, 1);
+  });
+
+  test('an identity refusal never retries format through the local isolate', () async {
+    final task = JsonOperationTask.withSharedFormatTaskFactory(
+      JsonOperation.format, '{"valid":true}',
+      usesSharedProduct: () async => throw const JsonSharedException(
+        'abi_unsupported', 'Product ABI mismatch.',
+      ),
+      sharedFormatTaskFactory: (_, _) => throw StateError('unexpected shared launch'),
+    );
+    await expectLater(task.result, _throwsFormat('Product ABI mismatch.'));
+  });
+
+  for (final shared in [false, true]) {
+    test('cancel before route reply prevents format launch (shared=$shared)', () async {
+      final route = Completer<bool>();
+      var starts = 0;
+      final task = JsonOperationTask.withSharedFormatTaskFactory(
+        JsonOperation.format, '{}',
+        usesSharedProduct: () => route.future,
+        sharedFormatTaskFactory: (_, _) {
+          starts++;
+          throw StateError('unexpected shared launch');
+        },
+      );
+      final cancelled = expectLater(task.result, _throwsFormat('操作已取消'));
+      await task.cancel();
+      await cancelled;
+      route.complete(shared);
+      await Future<void>.value();
+      expect(starts, 0);
+    });
+  }
+
   test('shared format reports parser diagnostics without a local fallback', () async {
     messenger.setMockMethodCallHandler(_sharedChannel, (_) async => {
       ..._sharedSuccess(),

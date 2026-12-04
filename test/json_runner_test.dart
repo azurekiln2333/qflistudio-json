@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -169,13 +170,17 @@ void main() {
       'formattedBytes': null,
     };
 
-    SandboxShellBackend terminal(List<String> chunks) {
+    SandboxShellBackend terminal(
+      List<String> chunks, {
+      Future<bool> Function()? usesSharedProduct,
+    }) {
       final backend = SandboxShellBackend(
         sandboxRoot: project.path,
         delegate: (backend, command) => jsonTerminalCommandWithSharedExecution(
           backend,
           command,
           startShared: startShared,
+          usesSharedProduct: usesSharedProduct,
         ),
       );
       final subscription = backend.output.listen((chunk) {
@@ -190,6 +195,200 @@ void main() {
 
     tearDown(() {
       messenger.setMockMethodCallHandler(channel, null);
+    });
+
+    test('Run and terminal check/format choose legacy before executing', () async {
+      final file = await write('data.json', '{"x":1}');
+      var selections = 0;
+      Future<bool> legacy() async {
+        selections++;
+        return false;
+      }
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
+        throw PlatformException(code: 'internal');
+      });
+      final run = (await JsonRunner.withSharedExecution(
+        startShared, usesSharedProduct: legacy,
+      ).run(projectPath: project.path, entryFile: file.path))!;
+      expect(await run.exitCode, 0);
+      expect(await run.stdout.join('\n'), '{\n  "x": 1\n}');
+      final chunks = <String>[];
+      final backend = terminal(chunks, usesSharedProduct: legacy);
+      await backend.execute('json check data.json');
+      expect(chunks.join(), contains('JSON 有效：2 个节点'));
+      await backend.execute('json format data.json');
+      await backend.execute('json minify data.json');
+      expect(backend.lastExitCode, 0);
+      expect(selections, 3);
+      expect(calls, isEmpty);
+      expect(await file.readAsString(), '{"x":1}');
+    });
+
+    test('an invalid route cannot turn a valid file into a local success', () async {
+      final file = await write('data.json', '{}');
+      Future<bool> mismatch() async =>
+          throw const JsonSharedException('abi_unsupported', 'Product ABI mismatch.');
+      final run = (await JsonRunner.withSharedExecution(
+        startShared, usesSharedProduct: mismatch,
+      ).run(projectPath: project.path, entryFile: file.path))!;
+      expect(await run.exitCode, 1);
+      expect(await run.stdout.toList(), isEmpty);
+      expect(await run.stderr.join(), 'Product ABI mismatch.');
+      final chunks = <String>[];
+      final backend = terminal(chunks, usesSharedProduct: mismatch);
+      await backend.execute('json check data.json');
+      expect(backend.lastExitCode, 1);
+      expect(chunks.join(), contains('Product ABI mismatch.'));
+    });
+
+    for (final shared in [false, true]) {
+      final routeName = shared ? 'shared' : 'legacy';
+
+      test('Run cancels a pending route before a late $routeName reply', () async {
+        final file = await write('data.json', '{"untouched":true}');
+        final route = Completer<bool>();
+        final selected = Completer<void>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          return valid('{"late":true}');
+        });
+        final result = (await JsonRunner.withSharedExecution(
+          startShared,
+          usesSharedProduct: () {
+            selected.complete();
+            return route.future;
+          },
+        ).run(projectPath: project.path, entryFile: file.path))!;
+        await selected.future;
+        expect(result.cancel, isNotNull);
+        final cancel = result.cancel!();
+        expect(result.cancel!(), same(cancel));
+        await cancel;
+        expect(await result.exitCode, 130);
+        route.complete(shared);
+        await Future<void>.delayed(Duration.zero);
+        expect(await result.stdout.toList(), isEmpty);
+        expect(await result.stderr.toList(), isEmpty);
+        expect(calls, isEmpty);
+        expect(await file.readAsString(), '{"untouched":true}');
+      });
+
+      test('Run times out its pending route before a late $routeName reply', () async {
+        final file = await write('data.json', '{}');
+        final route = Completer<bool>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          return valid('{"late":true}');
+        });
+        final result = (await JsonRunner.withSharedExecution(
+          startShared, usesSharedProduct: () => route.future,
+        ).run(projectPath: project.path, entryFile: file.path))!;
+        // Use the production five-second deadline with the selector unresolved.
+        // No native task or local parser may be launched by the late decision.
+        expect(await result.exitCode, 124);
+        route.complete(shared);
+        await Future<void>.delayed(Duration.zero);
+        expect(await result.stdout.toList(), isEmpty);
+        expect(
+          await result.stderr.join(),
+          'JSON product route selection timed out.',
+        );
+        expect(calls, isEmpty);
+        expect(await file.readAsString(), '{}');
+      });
+
+      for (final action in ['check', 'format']) {
+        test('terminal $action cancels before a late $routeName route reply', () async {
+          final file = await write('data.json', '{"untouched":true}');
+          final route = Completer<bool>();
+          final selected = Completer<void>();
+          final calls = <String>[];
+          messenger.setMockMethodCallHandler(channel, (call) async {
+            calls.add(call.method);
+            return call.arguments['action'] == 'validate' ? valid() : valid('{}');
+          });
+          final chunks = <String>[];
+          final backend = terminal(chunks, usesSharedProduct: () {
+            selected.complete();
+            return route.future;
+          });
+          final execution = backend.execute('json $action data.json');
+          await selected.future;
+          expect(backend.busy, isTrue);
+          await backend.interrupt();
+          await execution;
+          final stoppedOutput = chunks.join();
+          expect(stoppedOutput, contains('^C'));
+          expect(stoppedOutput, isNot(contains('untouched')));
+          expect(stoppedOutput, isNot(contains('JSON 有效')));
+          route.complete(shared);
+          await Future<void>.delayed(Duration.zero);
+          expect(chunks.join(), stoppedOutput);
+          expect(calls, isEmpty);
+          expect(backend.busy, isFalse);
+          expect(await file.readAsString(), '{"untouched":true}');
+        });
+      }
+
+      test('terminal bounds route waiting before a late $routeName reply', () async {
+        final file = await write('data.json', '{}');
+        final route = Completer<bool>();
+        final calls = <String>[];
+        messenger.setMockMethodCallHandler(channel, (call) async {
+          calls.add(call.method);
+          return valid('{}');
+        });
+        final chunks = <String>[];
+        final backend = terminal(chunks, usesSharedProduct: () => route.future);
+        await backend.execute('json format data.json');
+        expect(backend.lastExitCode, 124);
+        expect(backend.busy, isFalse);
+        expect(chunks.join(), contains('JSON product route selection timed out.'));
+        final timedOutOutput = chunks.join();
+        route.complete(shared);
+        await Future<void>.delayed(Duration.zero);
+        expect(chunks.join(), timedOutOutput);
+        expect(calls, isEmpty);
+        expect(await file.readAsString(), '{}');
+      });
+    }
+
+    test('Android resolution precedes one shared execution for each file action', () async {
+      const selector = MethodChannel('qfli_json/shared_worker');
+      final events = <String>[];
+      messenger.setMockMethodCallHandler(selector, (call) async {
+        expect(call.arguments, {'processAbi': 'arm64-v8a'});
+        events.add(call.method);
+        return 'shared-product';
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(selector, null));
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        events.add('${call.method}:${call.arguments["action"]}');
+        return invalidJson();
+      });
+      Future<bool> resolve() =>
+          JsonSharedExecution.resolveAndroidProductRoute(Abi.androidArm64);
+      final file = await write('ok.json', '{}');
+      final run = (await JsonRunner.withSharedExecution(
+        startShared, usesSharedProduct: resolve,
+      ).run(projectPath: project.path, entryFile: file.path))!;
+      expect(await run.exitCode, 1);
+      expect(await run.stderr.join(), contains('Worker rejected the value.'));
+      final chunks = <String>[];
+      final backend = terminal(chunks, usesSharedProduct: resolve);
+      for (final action in ['check', 'format']) {
+        await backend.execute('json $action ok.json');
+        expect(backend.lastExitCode, 1);
+      }
+      expect(events, [
+        'resolveProductRoute', 'execute:format',
+        'resolveProductRoute', 'execute:validate',
+        'resolveProductRoute', 'execute:format',
+      ]);
     });
 
     test('Run returns live streams and cancel before native output', () async {
@@ -492,7 +691,7 @@ void main() {
       expect(backend.busy, isFalse);
     });
 
-    test('terminal retains an interrupt received before worker start', () async {
+    test('terminal skips the worker after an interrupt before route attachment', () async {
       await write('data.json', '{}');
       final reply = Completer<Object?>();
       final calls = <String>[];
@@ -510,7 +709,7 @@ void main() {
       await execution;
       reply.complete(valid());
       await Future<void>.delayed(Duration.zero);
-      expect(calls, ['execute', 'cancel']);
+      expect(calls, isEmpty);
       expect(chunks.join(), isNot(contains('JSON 有效')));
       expect(backend.busy, isFalse);
     });

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:ffi' show Abi;
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -148,6 +149,7 @@ Future<void> _load(
   String source = '{"a":1}',
   bool readOnly = false,
   bool mutateFactoryBytes = false,
+  Future<bool> Function()? usesSharedProduct,
   Future<String?> Function(String)? save,
 }) async {
   JsonSharedTask start(
@@ -178,10 +180,12 @@ Future<void> _load(
         ),
         sharedValidationTaskFactory: (bytes) =>
             start(JsonToolchainAction.validate, bytes),
+        usesSharedProduct: usesSharedProduct,
         formatTaskFactory: (source) =>
             JsonOperationTask.withSharedFormatTaskFactory(
               JsonOperation.format,
               source,
+              usesSharedProduct: usesSharedProduct,
               sharedFormatTaskFactory: (bytes, timeout) =>
                   start(JsonToolchainAction.format, bytes, timeout),
             ),
@@ -238,6 +242,66 @@ void main() {
     expect(page, contains('compute(JsonWorkbench.inspect, source)'));
     expect(page, isNot(contains('debugDefaultTargetPlatformOverride')));
   });
+
+  testWidgets('manual validate reserves admission and drops a stale route reply', (tester) async {
+    final route = Completer<bool>();
+    var selections = 0;
+    await _load(tester, usesSharedProduct: () {
+      selections++;
+      return route.future;
+    });
+    await _showOutput(tester);
+    final validate = _button(tester, '校验').onPressed!;
+    final format = _button(tester, '格式化').onPressed!;
+    validate();
+    validate();
+    format();
+    await tester.pump();
+    _expectBusy(tester, true);
+    final source = _source(tester);
+    final original = source.text;
+    source.text = '{"changed":true}';
+    source.text = original;
+    route.complete(true);
+    await tester.pump();
+    _expectBusy(tester, false);
+    expect(host.calls, isEmpty);
+    expect(selections, 1);
+    expect(_output(tester), _emptyOutput);
+  });
+
+  testWidgets('manual validate uses the existing legacy inspection', (tester) async {
+    await _load(tester, source: '{"a":1}', usesSharedProduct: () async => false);
+    await _showOutput(tester);
+    _button(tester, '校验').onPressed!();
+    await _until(tester, () => _output(tester).contains('校验通过：2 个节点'), 'legacy validation');
+    expect(host.calls, isEmpty);
+    expect(_source(tester).text, '{"a":1}');
+  });
+
+  for (final lateRoute in ['legacy-product', 'shared-product']) {
+    testWidgets('manual route timeout releases admission before late $lateRoute', (tester) async {
+      const selector = MethodChannel('qfli_json/shared_worker');
+      final reply = Completer<Object?>();
+      messenger.setMockMethodCallHandler(selector, (_) => reply.future);
+      addTearDown(() => messenger.setMockMethodCallHandler(selector, null));
+      await _load(tester, usesSharedProduct: () =>
+          JsonSharedExecution.resolveAndroidProductRoute(Abi.androidArm64));
+      await _showOutput(tester);
+      _button(tester, '校验').onPressed!();
+      await tester.pump(const Duration(milliseconds: 4999));
+      _expectBusy(tester, true);
+      expect(host.calls, isEmpty);
+      await tester.pump(const Duration(milliseconds: 1));
+      _expectBusy(tester, false);
+      expect(_output(tester), contains('JSON product route selection timed out.'));
+      reply.complete(lateRoute);
+      await tester.pump();
+      expect(host.calls, isEmpty);
+      expect(_output(tester), isNot(contains('校验通过')));
+      expect(_source(tester).text, '{"a":1}');
+    });
+  }
 
   testWidgets('manual validation captures unsaved UTF-8 and waits for shared success', (
     tester,

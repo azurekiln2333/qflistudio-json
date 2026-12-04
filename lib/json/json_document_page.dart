@@ -15,6 +15,7 @@ import 'json_workbench.dart';
 class JsonDocumentPage extends StatefulWidget {
   const JsonDocumentPage({super.key, required this.request})
     : _sharedValidationTaskFactory = null,
+      _usesSharedProduct = null,
       _formatTaskFactory = null;
 
   @visibleForTesting
@@ -24,13 +25,16 @@ class JsonDocumentPage extends StatefulWidget {
     required JsonSharedTask Function(Uint8List sourceBytes)
     sharedValidationTaskFactory,
     JsonOperationTask Function(String source)? formatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
   }) : _sharedValidationTaskFactory = sharedValidationTaskFactory,
+       _usesSharedProduct = usesSharedProduct,
        _formatTaskFactory = formatTaskFactory;
 
   final DocumentToolRequest request;
   final JsonSharedTask Function(Uint8List sourceBytes)?
   _sharedValidationTaskFactory;
   final JsonOperationTask Function(String source)? _formatTaskFactory;
+  final Future<bool> Function()? _usesSharedProduct;
   @override
   State<JsonDocumentPage> createState() => _JsonDocumentPageState();
 }
@@ -51,11 +55,15 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
   Future<void>? _transformCleanup;
   JsonSharedTask? _manualValidationTask;
   Future<void>? _manualCleanup;
+  bool _selectingManualRoute = false;
   int _manualGeneration = 0;
   bool _closing = false;
   String _query = '';
   bool get _dirty => _source.text != _saved;
-  bool get _busy => _manualValidationTask != null || _transformTask != null;
+  bool get _busy =>
+      _selectingManualRoute ||
+      _manualValidationTask != null ||
+      _transformTask != null;
   bool get _usesSharedValidation =>
       widget._sharedValidationTaskFactory != null ||
       JsonSharedExecution.isSupportedPlatform;
@@ -127,19 +135,33 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
 
   Future<void> _validateManually() async {
     if (_busy || _closing) return;
-    if (!_usesSharedValidation) return _validate(log: true);
+    final factory = widget._sharedValidationTaskFactory;
+    if (!_usesSharedValidation) {
+      return _validate(log: true);
+    }
     final source = _source.text;
     final generation = ++_manualGeneration;
     JsonSharedTask? task;
     try {
+      setState(() => _selectingManualRoute = true);
+      final resolveRoute = widget._usesSharedProduct;
+      final shared = (factory != null && resolveRoute == null) ||
+          await (resolveRoute ?? JsonSharedExecution.usesSharedProduct)();
+      if (!mounted || _closing || generation != _manualGeneration) return;
+      if (!shared) {
+        await _validate(log: true);
+        return;
+      }
       final bytes = Uint8List.fromList(utf8.encode(source));
-      task =
-          widget._sharedValidationTaskFactory?.call(bytes) ??
+      task = factory?.call(bytes) ??
           JsonSharedExecution.start(
             action: JsonToolchainAction.validate,
             sourceBytes: bytes,
           );
-      setState(() => _manualValidationTask = task);
+      setState(() {
+        _selectingManualRoute = false;
+        _manualValidationTask = task;
+      });
       final result = await task.result;
       if (!mounted || _closing || generation != _manualGeneration) return;
       final String message;
@@ -167,6 +189,9 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
         setState(() => _appendOutput(_errorMessage(error)));
       }
     } finally {
+      if (task == null && _selectingManualRoute && mounted && !_closing) {
+        setState(() => _selectingManualRoute = false);
+      }
       if (task != null) await _finishManualValidation(task);
     }
   }
