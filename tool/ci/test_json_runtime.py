@@ -327,6 +327,47 @@ class RuntimePreparationTests(unittest.TestCase):
         self.assertNotIn("data", runtime.STAGED_KINDS)
         self.assertNotIn("other", runtime.STAGED_KINDS)
 
+    def test_sdk_missing_pie_flag_reports_relative_member_and_keeps_rejection(self) -> None:
+        entries = sdk_entries(183)
+        payload = bytearray(elf_object(183, pie=True))
+        # Keep ET_DYN and PT_INTERP, but clear the literal DT_FLAGS_1 value.
+        struct.pack_into("<Q", payload, 0x2000 + 2 * 16 + 8, 0)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dart"] = bytes(payload)
+        with self.assertRaises(runtime.Blocked) as rejected:
+            self.run_prepare(entries, sdk_entries(62))
+        self.assertEqual(
+            str(rejected.exception),
+            'arm64-v8a: ELF is neither a PIE nor a shared object '
+            '(eType=3, interp="/system/bin/linker64", df1Pie=false); sdkPath="bin/dart"',
+        )
+        self.assertNotIn(str(self.tmp), str(rejected.exception))
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+        self.assertFalse((self.tmp / "out/SHA256SUMS").exists())
+        self.assertEqual(list((self.tmp / "out/jniLibs/arm64-v8a").iterdir()), [])
+
+    def test_rejected_sdk_diagnostic_escapes_and_bounds_member_and_interpreter(self) -> None:
+        entries = sdk_entries(183)
+        payload = bytearray(elf_object(183, pie=True, e_type=2))
+        interp = b"/system/bin/\n" + b"i" * 240 + b"\x00"
+        payload[0x1000:0x1000 + len(interp)] = interp
+        # The fixture's fourth program header is PT_INTERP.
+        struct.pack_into("<QQ", payload, 64 + 3 * 56 + 32, len(interp), len(interp))
+        relative = "bin/" + "/".join(["\n" + "m" * 80] * 3)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/{relative}"] = bytes(payload)
+        with self.assertRaises(runtime.Blocked) as rejected:
+            self.run_prepare(entries, sdk_entries(62))
+        message = str(rejected.exception)
+        self.assertIn("ELF is neither a PIE nor a shared object (eType=2,", message)
+        self.assertIn('interp="/system/bin/\\n', message)
+        self.assertIn('df1Pie=true); sdkPath="bin/\\n', message)
+        self.assertNotIn("\n", message)
+        self.assertNotIn(str(self.tmp), message)
+        self.assertLessEqual(len(message.encode("ascii")), 512)
+        self.assertNotIn("i" * 200, message)
+        self.assertNotIn("m" * 80 + "/\\n" + "m" * 80, message)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+        self.assertFalse((self.tmp / "out/SHA256SUMS").exists())
+
     def test_rejects_unknown_dependency(self) -> None:
         entries = sdk_entries(183)
         entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(

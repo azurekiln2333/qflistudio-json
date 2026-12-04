@@ -585,6 +585,12 @@ class Elf:
         return kind, evidence
 
 
+def native_diagnostic_text(value: str) -> str:
+    """Bound and escape one diagnostic field without exposing host paths."""
+    encoded = json.dumps(value, ensure_ascii=True)
+    return encoded if len(encoded) <= 160 else encoded[:156] + '..."'
+
+
 def inspect_native(data: bytes, abi: str) -> tuple[Elf, str, dict]:
     elf = Elf(data)
     require(
@@ -595,7 +601,12 @@ def inspect_native(data: bytes, abi: str) -> tuple[Elf, str, dict]:
     kind, evidence = elf.kind(data)
     # A fixed-address ET_EXEC classifies as `data`. It must never be staged as a
     # native or asset row, so the gate is an allowlist, not `!= "other"`.
-    require(kind in STAGED_KINDS, f"{abi}: ELF is neither a PIE nor a shared object")
+    require(
+        kind in STAGED_KINDS,
+        f"{abi}: ELF is neither a PIE nor a shared object "
+        f"(eType={elf.e_type}, interp={native_diagnostic_text(elf.interp) if elf.interp is not None else 'null'}, "
+        f"df1Pie={str(evidence['df1Pie']).lower()})",
+    )
     return elf, kind, evidence
 
 
@@ -790,7 +801,12 @@ def stage_abi(
         )
         digest = sha256_bytes(payload)
         if payload[:4] == b"\x7fELF":
-            _elf, kind, evidence = inspect_native(payload, abi)
+            try:
+                _elf, kind, evidence = inspect_native(payload, abi)
+            except Blocked as error:
+                raise Blocked(
+                    f"{error}; sdkPath={native_diagnostic_text(relative)}"
+                ) from error
             native_payloads[relative] = payload
             evidence_records.append(
                 {
