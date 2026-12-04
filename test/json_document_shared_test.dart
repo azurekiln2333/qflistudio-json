@@ -149,7 +149,19 @@ Future<void> _load(
   bool readOnly = false,
   bool mutateFactoryBytes = false,
   Future<String?> Function(String)? save,
+  void Function(Zone, Duration)? onFormatTimerCreated,
 }) async {
+  // Widget callbacks can run in the binding zone. Keep task timers in the
+  // caller's fake-clock zone and delegate their real creation unchanged.
+  final formatTaskZone = Zone.current.fork(
+    specification: ZoneSpecification(
+      createTimer: (self, parent, zone, duration, callback) {
+        onFormatTimerCreated?.call(zone, duration);
+        return parent.createTimer(zone, duration, callback);
+      },
+    ),
+  );
+
   JsonSharedTask start(
     JsonToolchainAction action,
     Uint8List bytes, [
@@ -178,13 +190,14 @@ Future<void> _load(
         ),
         sharedValidationTaskFactory: (bytes) =>
             start(JsonToolchainAction.validate, bytes),
-        formatTaskFactory: (source) =>
-            JsonOperationTask.withSharedFormatTaskFactory(
-              JsonOperation.format,
-              source,
-              sharedFormatTaskFactory: (bytes, timeout) =>
-                  start(JsonToolchainAction.format, bytes, timeout),
-            ),
+        formatTaskFactory: (source) => formatTaskZone.run(
+          () => JsonOperationTask.withSharedFormatTaskFactory(
+            JsonOperation.format,
+            source,
+            sharedFormatTaskFactory: (bytes, timeout) =>
+                start(JsonToolchainAction.format, bytes, timeout),
+          ),
+        ),
       ),
     ),
   );
@@ -546,11 +559,22 @@ void main() {
   testWidgets('format deadline retains admission until cleanup and holds on failure', (
     tester,
   ) async {
-    await _load(tester);
+    final testZone = Zone.current;
+    final formatTimers = <(Zone, Duration)>[];
+    await _load(
+      tester,
+      onFormatTimerCreated: (zone, duration) =>
+          formatTimers.add((zone, duration)),
+    );
     final validate = _button(tester, '校验').onPressed!;
     final format = _button(tester, '格式化').onPressed!;
     format();
     await tester.pump();
+    final deadlineTimers = formatTimers
+        .where((entry) => entry.$2 == const Duration(seconds: 5))
+        .toList();
+    expect(deadlineTimers, hasLength(1));
+    expect(deadlineTimers.single.$1.parent, same(testZone));
     final session = host.sessions.single;
     expect(session.request['timeoutMs'], 5000);
     await tester.pump(const Duration(milliseconds: 4999));
