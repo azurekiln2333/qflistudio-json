@@ -8,9 +8,11 @@ The existing package inspector still owns manifest semantics and native checks.
 
 The stage owns all assets/qfli-toolchain/** and jniLibs/{arm64-v8a,x86_64}/*.
 The extension's lib/** set is closed. The product may retain unrelated Flutter
-and plugin libraries, but not extra reserved libqfli* files or staged native
-basenames under any ABI. Every controlled asset, including any profile file
-and the manifest's embedded profile, must match the very same stage verbatim.
+and plugin libraries, including the exact product Git paths listed below, but
+not other reserved libqfli* files. Staged native basenames remain controlled
+under every ABI and path, even when they collide with the Git exemption.
+Every controlled asset, including any profile file and the manifest's embedded
+profile, must match the very same stage verbatim.
 
 CLI output is a new file outside the repository and stage. GitHub Actions only:
   python tool/ci/compare_json_toolchain_payloads.py \
@@ -54,6 +56,15 @@ REQUIRED_DATA = (
     "version",
 )
 REQUIRED_NATIVE = ("libqfli_toolchain.so", "libqfli_dartvm.so")
+# Product qfli_git is pinned by pubspec.lock and native-contract.json. Its
+# Android module packages this basename through the default jniLibs source set.
+# native_dependencies.py owns Git byte/ABI verification. Only these exact
+# product paths are unrelated here; staged basenames always take precedence.
+PRODUCT_ONLY_NATIVE_PATHS = frozenset({
+    "lib/armeabi-v7a/libqfli_git.so",
+    "lib/arm64-v8a/libqfli_git.so",
+    "lib/x86_64/libqfli_git.so",
+})
 NATIVE_NAME = re.compile(r"lib[A-Za-z0-9][A-Za-z0-9+._-]{0,119}\.so\Z")
 MAX_APK_BYTES = 3 * 1024**3
 MAX_MEMBER_BYTES = 512 * 1024**2
@@ -347,7 +358,10 @@ def _controlled(name: str, native_names: set[str], *, extension: bool) -> bool:
         return True
     if name == "lib" or name.startswith("lib/"):
         basename = name.rsplit("/", 1)[-1]
-        return extension or basename.startswith("libqfli") or basename in native_names
+        return (
+            extension or basename in native_names
+            or (basename.startswith("libqfli") and name not in PRODUCT_ONLY_NATIVE_PATHS)
+        )
     return False
 
 
@@ -395,11 +409,7 @@ def compare_payloads(
         return _compare(Path(product_apk), Path(extension_apk), root, source_sha, run_id, run_attempt)
     except ComparisonError:
         raise
-    except zipfile.BadZipFile as error:
-        if "extra field" in str(error).lower():
-            raise ComparisonError("extra field is not permitted") from error
-        raise ComparisonError(f"unreadable or malformed comparison input: {type(error).__name__}") from error
-    except (OSError, ValueError, UnicodeError, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, struct.error) as error:
+    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, struct.error) as error:
         raise ComparisonError(f"unreadable or malformed comparison input: {type(error).__name__}") from error
 
 

@@ -20,6 +20,7 @@ import unittest
 from unittest import mock
 import warnings
 import zipfile
+import zlib
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise RuntimeError("cloud-only: payload comparator regressions run in GitHub Actions")
@@ -262,6 +263,68 @@ class PayloadComparisonTests(unittest.TestCase):
         with self.blocked("extension controlled payload set differs"):
             self.compare()
 
+    def test_product_preserves_exact_git_plugin_paths_outside_shared_payloads(self):
+        baseline = self.compare()
+        git = {
+            f"lib/{abi}/libqfli_git.so": f"unrelated product Git plugin: {abi}".encode("ascii")
+            for abi in ("armeabi-v7a", "arm64-v8a", "x86_64")
+        }
+        self.pack(product={**self.payloads, **git})
+        evidence = self.compare()
+        self.assertEqual([row["path"] for row in evidence["files"]], sorted(self.payloads))
+        self.assertEqual(evidence["controlledFileCount"], baseline["controlledFileCount"])
+        self.assertEqual(evidence["stagedControlledTreeSha256"], baseline["stagedControlledTreeSha256"])
+        self.assertEqual(evidence["extensionApk"], baseline["extensionApk"])
+        self.assertEqual(evidence["productApk"]["sha256"], sha256(self.product.read_bytes()))
+        with zipfile.ZipFile(self.product) as archive:
+            for name, payload in git.items():
+                self.assertEqual(archive.read(name), payload)
+
+    def test_product_git_exemption_never_opens_extension_native_set(self):
+        for abi in ("armeabi-v7a", "arm64-v8a", "x86_64"):
+            with self.subTest(abi=abi):
+                name = f"lib/{abi}/libqfli_git.so"
+                self.pack(extension={**self.payloads, name: b"not an extension runtime library"})
+                with self.blocked("extension controlled payload set differs"):
+                    self.compare()
+
+    def test_product_git_exemption_is_not_a_basename_prefix_or_abi_wildcard(self):
+        for name in (
+            "lib/wrong/libqfli_git.so", "lib/arm64-v8a-extra/libqfli_git.so",
+            "lib/arm64-v8a/nested/libqfli_git.so", "lib/libqfli_git.so",
+            "lib/arm64-v8a/libqfli_git_extra.so", "lib/arm64-v8a/libqfli_git.so.1",
+            "lib/arm64-v8a/libqfli_unknown_runtime.so",
+            "lib/armeabi-v7a/libqfli_dart_sdk.so", "lib/wrong/libdependency.so",
+        ):
+            with self.subTest(name=name):
+                self.pack(product={**self.payloads, name: b"unexpected alias"})
+                with self.blocked("product controlled payload set differs"):
+                    self.compare()
+
+    def test_staged_git_basename_takes_precedence_over_product_exemption(self):
+        name = "lib/arm64-v8a/libqfli_git.so"
+        payload = native_header(183, b"staged collision must remain controlled")
+        self.stage_path(name).write_bytes(payload)
+        rows = {**self.payloads, name: payload}
+        self.pack(product=rows, extension=rows)
+        self.assertIn(name, [row["path"] for row in self.compare()["files"]])
+        self.pack(product=self.payloads, extension=rows)
+        with self.blocked("product controlled payload set differs"):
+            self.compare()
+        changed = {**rows, name: payload[:-1] + bytes([payload[-1] ^ 1])}
+        self.pack(product=changed, extension=changed)
+        with self.blocked("controlled payload bytes differ"):
+            self.compare()
+        # Even another normally exempt Git path becomes an extra staged alias.
+        self.pack(product={**rows, "lib/armeabi-v7a/libqfli_git.so": payload}, extension=rows)
+        with self.blocked("product controlled payload set differs"):
+            self.compare()
+        wrong = {**rows, name: native_header(62, b"wrong ABI at the exempt product path")}
+        self.stage_path(name).write_bytes(wrong[name])
+        self.pack(product=wrong, extension=wrong)
+        with self.blocked("wrong ABI or layout"):
+            self.compare()
+
     def test_required_stage_files_and_abis_cannot_be_missing(self):
         name = "lib/arm64-v8a/libqfli_toolchain.so"
         path = self.stage_path(name)
@@ -348,10 +411,40 @@ class PayloadComparisonTests(unittest.TestCase):
                 self.pack(product_extra=[member("unrelated-link", b"target", mode=mode)])
                 with self.blocked("link, special file"):
                     self.compare()
-        for kind in (0x000D, 0x756E, 0x7075, 0x0001):
-            self.pack(product_extra=[member("unrelated-extra", b"data", extra=struct.pack("<HH", kind, 0))])
-            with self.blocked("extra field is not permitted"):
-                self.compare()
+        name = "unrelated-extra"
+        link = b"target"
+        asi = struct.pack("<HIHH", stat.S_IFLNK | 0o777, len(link), 0, 0) + link
+        # Complete TLVs let ZipFile decode the archive, so this tests our
+        # forbidden-kind policy rather than Python's malformed-extra wording.
+        records = (
+            (0x000D, struct.pack("<IIHH", 0, 0, 0, 0) + link),
+            (0x756E, struct.pack("<I", zlib.crc32(asi)) + asi),
+            (0x7075, struct.pack("<BI", 1, zlib.crc32(name.encode("ascii"))) + b"alternate"),
+            (0x0001, struct.pack("<QQ", 4, 4)),
+        )
+        for target in ("product", "extension"):
+            for kind, data in records:
+                with self.subTest(target=target, kind=kind):
+                    extra = struct.pack("<HH", kind, len(data)) + data
+                    self.pack(**{target + "_extra": [member(name, b"data", extra=extra)]})
+                    with zipfile.ZipFile(getattr(self, target)) as archive:
+                        self.assertEqual(archive.getinfo(name).extra, extra)
+                        self.assertEqual(archive.read(name), b"data")
+                    with self.blocked("^ZIP64, link or alternate-path extra field is not permitted$"):
+                        self.compare()
+
+    def test_malformed_zip_extras_fail_closed_without_python_message_matching(self):
+        for target in ("product", "extension"):
+            with self.subTest(target=target):
+                valid = struct.pack("<HH", 0xCAFE, 1) + b"x"
+                malformed = struct.pack("<HH", 0xCAFE, 3) + b"x"
+                self.pack(**{target + "_extra": [member("unrelated-extra", b"data", extra=valid)]})
+                self.assertEqual(self.compare()["controlledFileCount"], len(self.payloads))
+                self.pack(**{target + "_extra": [member("unrelated-extra", b"data", extra=malformed)]})
+                # Either parser may detect malformed bytes first. Both must
+                # yield ComparisonError, independent of BadZipFile text.
+                with self.assertRaises(comparator.ComparisonError):
+                    self.compare()
 
     def test_zip_extra_fields_allow_alignment_but_reject_malformed_records(self):
         for extra in (
