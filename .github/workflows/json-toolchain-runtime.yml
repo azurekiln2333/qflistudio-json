@@ -302,7 +302,7 @@ jobs:
           set -euo pipefail
           df -h "$RUNNER_TEMP"
           free -h
-          python tool/ci/run_logged.py sdk-build-${{ matrix.abi }} -- \
+          python tool/ci/run_logged.py sdk-build -- \
             python tool/ci/build_json_android_sdk.py \
               --abi "${{ matrix.abi }}" \
               --input-lock toolchain/android-runtime/source-build.lock.json \
@@ -595,7 +595,7 @@ jobs:
           (cd "$RUNNER_TEMP/json-runtime" && sha256sum --check SHA256SUMS)
           extension="android/toolchain/extension/build/outputs/qfli-toolchain/release/qfli-toolchain-json-${QFLI_TOOLCHAIN_VERSION}-android-arm64-x64.apk"
           for abi in arm64-v8a x86_64; do
-            python tool/ci/run_logged.py "payload-comparison-$abi" -- \
+            python tool/ci/run_logged.py "payload-comparison-${abi//_/-}" -- \
               python tool/ci/compare_json_toolchain_payloads.py \
                 --product-apk "build/app/outputs/flutter-apk/app-$abi-release.apk" \
                 --product-abi "$abi" --extension-apk "$extension" \
