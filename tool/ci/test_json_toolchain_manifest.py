@@ -709,6 +709,29 @@ class ManifestGenerationTests(unittest.TestCase):
         )
 
 
+def crc32_payload(target, prefix=b""):
+    """Solve a four-byte suffix over GF(2), so signature CRC fixtures are real."""
+    baseline = zlib.crc32(prefix + bytes(4))
+    basis = {}
+    for bit in range(32):
+        mask = 1 << bit
+        delta = zlib.crc32(prefix + mask.to_bytes(4, "little")) ^ baseline
+        while delta:
+            pivot = delta.bit_length() - 1
+            if pivot not in basis:
+                basis[pivot] = (delta, mask)
+                break
+            row, choice = basis[pivot]
+            delta ^= row
+            mask ^= choice
+    delta, suffix = target ^ baseline, 0
+    while delta:
+        row, choice = basis[delta.bit_length() - 1]
+        delta ^= row
+        suffix ^= choice
+    return prefix + suffix.to_bytes(4, "little")
+
+
 class ZipReaderTests(unittest.TestCase):
     MEMBERS = (
         ("assets/qfli-toolchain/first.txt", b"first\0payload" * 30),
@@ -723,6 +746,124 @@ class ZipReaderTests(unittest.TestCase):
         local = struct.unpack_from("<I", blob, central + 42)[0]
         self.assertEqual(blob[local:local + 4], b"PK\x03\x04")
         return central, local
+
+    def descriptor_fixture(self, *, signed, compression=zipfile.ZIP_STORED, payload=None):
+        name, default = self.MEMBERS[0]
+        blob = bytearray(zip_bytes(((name, default if payload is None else payload),), compression=compression, descriptor=True))
+        central, local = self.positions(blob)
+        name_size, extra_size = struct.unpack_from("<HH", blob, local + 26)
+        descriptor = local + 30 + name_size + extra_size + struct.unpack_from("<I", blob, central + 20)[0]
+        self.assertEqual(blob[descriptor:descriptor + 4], b"PK\x07\x08")
+        self.assertEqual(descriptor + 16, central)
+        if not signed:
+            blob = self.replace_descriptor(blob, descriptor, blob[descriptor + 4:central])
+        return blob, descriptor
+
+    def replace_descriptor(self, original, descriptor, replacement):
+        """Replace a single-member trailer, preserving its real central record."""
+        blob = bytearray(original)
+        central, _local = self.positions(blob)
+        blob[descriptor:central] = replacement
+        eocd = blob.rfind(b"PK\x05\x06")
+        struct.pack_into("<I", blob, eocd + 16, descriptor + len(replacement))
+        return blob
+
+    def test_signed_and_unsigned_descriptors_match_real_payloads(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for signed in (False, True):
+                with self.subTest(compression=compression, signed=signed):
+                    blob, descriptor = self.descriptor_fixture(signed=signed, compression=compression)
+                    entry = inspector.read_zip(blob)[self.MEMBERS[0][0]]
+                    self.assertEqual(entry.end, descriptor + (16 if signed else 12))
+                    self.assertEqual(inspector.extract_member(blob, entry), self.MEMBERS[0][1])
+
+    def test_descriptor_crc_equal_to_signature_is_not_an_implicit_prefix(self):
+        payload = crc32_payload(0x08074B50)
+        self.assertEqual(zlib.crc32(payload), 0x08074B50)
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for signed in (False, True):
+                with self.subTest(compression=compression, signed=signed):
+                    blob, descriptor = self.descriptor_fixture(signed=signed, compression=compression, payload=payload)
+                    self.assertEqual(blob[descriptor:descriptor + 4], b"PK\x07\x08")
+                    entry = inspector.read_zip(blob)[self.MEMBERS[0][0]]
+                    self.assertEqual(entry.end, descriptor + (16 if signed else 12))
+                    self.assertEqual(inspector.extract_member(blob, entry), payload)
+
+    def test_ambiguous_descriptor_signature_is_rejected(self):
+        signature = 0x08074B50
+        blob = struct.pack("<4I", signature, signature, signature, signature)
+        with self.assertRaisesRegex(inspector.Rejected, "a ZIP data descriptor has an ambiguous signature"):
+            inspector._zip32_descriptor_end(blob, 0, len(blob), (signature, signature, signature))
+
+    def test_missing_and_truncated_descriptors_are_rejected(self):
+        for signed in (False, True):
+            original, descriptor = self.descriptor_fixture(signed=signed)
+            central, _local = self.positions(original)
+            trailer = original[descriptor:central]
+            for kept in range(len(trailer)):
+                with self.subTest(signed=signed, descriptor_bytes=kept):
+                    blob = self.replace_descriptor(original, descriptor, trailer[:kept])
+                    with self.assertRaisesRegex(inspector.Rejected, "a ZIP data descriptor is missing, truncated or conflicts with the central record"):
+                        inspector.read_zip(blob)
+
+    def test_descriptor_crc_and_both_sizes_must_equal_the_directory(self):
+        for signed in (False, True):
+            original, descriptor = self.descriptor_fixture(signed=signed)
+            for field in range(3):
+                with self.subTest(signed=signed, field=field):
+                    blob = bytearray(original)
+                    blob[descriptor + (4 if signed else 0) + 4 * field] ^= 1
+                    with self.assertRaisesRegex(inspector.Rejected, "a ZIP data descriptor is missing, truncated or conflicts with the central record"):
+                        inspector.read_zip(blob)
+
+    def test_descriptor_cannot_overlap_another_real_local_header(self):
+        # The next local header's first 12 bytes are also a valid unsigned
+        # descriptor: CRC = PK0304, compressed size = 20, expanded size = 8.
+        first = crc32_payload(0x04034B50, prefix=bytes(4))
+        self.assertEqual(len(first), 8)
+        self.assertEqual(zlib.crc32(first), 0x04034B50)
+        compressed_first = b"\0" + struct.pack("<HH", 8, 0xFFF7) + first + b"\0\0\0\xff\xff\x03\0"
+        self.assertEqual(len(compressed_first), 20)
+        self.assertEqual(zlib.decompress(compressed_first, -15), first)
+        second = b"second real payload"
+        compressor = zlib.compressobj(wbits=-15)
+        compressed_second = compressor.compress(second) + compressor.flush()
+        first_name, second_name = b"first.txt", b"second.txt"
+
+        def local(name, flags, payload, compressed):
+            facts = (0, 0, 0) if flags & 8 else (zlib.crc32(payload), len(compressed), len(payload))
+            return struct.pack("<4s5H3I2H", b"PK\x03\x04", 20, flags, 8, 0, 33, *facts, len(name), 0) + name
+
+        def central(name, flags, payload, compressed, offset):
+            return struct.pack(
+                "<4s6H3I5H2I", b"PK\x01\x02", 0x0314, 20, flags, 8, 0, 33,
+                zlib.crc32(payload), len(compressed), len(payload), len(name), 0, 0, 0, 0,
+                (stat.S_IFREG | 0o644) << 16, offset,
+            ) + name
+
+        first_local = local(first_name, 8, first, compressed_first) + compressed_first
+        second_local = local(second_name, 0, second, compressed_second) + compressed_second
+        self.assertEqual(second_local[:12], struct.pack("<III", 0x04034B50, 20, 8))
+        for signed in (False, True):
+            with self.subTest(signed=signed):
+                prefix = b"PK\x07\x08" if signed else b""
+                valid_descriptor = prefix + struct.pack("<III", zlib.crc32(first), len(compressed_first), len(first))
+                valid_area = first_local + valid_descriptor + second_local
+                valid_directory = central(first_name, 8, first, compressed_first, 0)
+                valid_directory += central(second_name, 0, second, compressed_second, len(first_local) + len(valid_descriptor))
+                valid_eocd = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 2, 2, len(valid_directory), len(valid_area), 0)
+                valid_blob = valid_area + valid_directory + valid_eocd
+                valid_entries = inspector.read_zip(valid_blob)
+                self.assertEqual(inspector.extract_member(valid_blob, valid_entries["first.txt"]), first)
+                self.assertEqual(inspector.extract_member(valid_blob, valid_entries["second.txt"]), second)
+
+                second_offset = len(first_local) + len(prefix)
+                area = first_local + prefix + second_local
+                directory = central(first_name, 8, first, compressed_first, 0)
+                directory += central(second_name, 0, second, compressed_second, second_offset)
+                eocd = struct.pack("<4s4H2IH", b"PK\x05\x06", 0, 0, 2, 2, len(directory), len(area), 0)
+                with self.assertRaisesRegex(inspector.Rejected, "two ZIP members overlap"):
+                    inspector.read_zip(area + directory + eocd)
 
     def test_zip32_offsets_read_stored_deflated_and_descriptor_members(self):
         for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
@@ -827,6 +968,62 @@ class ZipReaderTests(unittest.TestCase):
         struct.pack_into("<I", blob, central + 24, inspector.MAX_ZIP_MEMBER_BYTES + 1)
         with self.assertRaisesRegex(inspector.Rejected, "ZIP member exceeds its byte limit"):
             inspector.read_zip(blob)
+
+
+class AxmlTypedValueTests(unittest.TestCase):
+    def application_attribute(self, *, name="label", value="raw label", include_raw=False):
+        elements = [
+            inspector.AxmlElement("manifest", ()),
+            inspector.AxmlElement("application", ((name, value),)),
+        ]
+        blob = bytearray(binary_manifest(elements, include_raw=include_raw))
+        position, start_elements = 8, 0
+        while position < len(blob):
+            kind, header, size = struct.unpack_from("<HHI", blob, position)
+            if kind == 0x0102:
+                start_elements += 1
+                if start_elements == 2:
+                    body = position + header
+                    attribute_start = struct.unpack_from("<H", blob, body + 8)[0]
+                    return blob, body + attribute_start
+            position += size
+        self.fail("the binary fixture has no application attribute")
+
+    def test_typed_value_requires_size_eight_and_zero_reserved_byte(self):
+        for include_raw in (False, True):
+            for size, reserved in ((0, 0), (7, 0), (9, 0), (0xFFFF, 0), (8, 1), (8, 0xFF)):
+                with self.subTest(include_raw=include_raw, size=size, reserved=reserved):
+                    blob, attribute = self.application_attribute(include_raw=include_raw)
+                    struct.pack_into("<HB", blob, attribute + 12, size, reserved)
+                    with self.assertRaisesRegex(inspector.Rejected, "a manifest typed value is malformed"):
+                        inspector.parse_axml(blob)
+
+    def test_typed_string_overrides_conflicting_raw_text(self):
+        blob, attribute = self.application_attribute(include_raw=True)
+        # String-pool index zero is the fixture's literal namespace prefix.
+        struct.pack_into("<I", blob, attribute + 16, 0)
+        application = inspector.parse_axml(blob)[1]
+        self.assertEqual(application.get("label"), "android")
+        struct.pack_into("<I", blob, attribute + 16, 0xFFFFFFFF)
+        with self.assertRaisesRegex(inspector.Rejected, "an attribute value points outside the string pool"):
+            inspector.parse_axml(blob)
+
+    def test_typed_boolean_true_cannot_hide_behind_raw_false(self):
+        blob, attribute = self.application_attribute(name="hasCode", value="false", include_raw=True)
+        struct.pack_into("<I", blob, attribute + 16, 0xFFFFFFFF)
+        elements = inspector.parse_axml(blob)
+        self.assertEqual(elements[1].get("hasCode"), "true")
+        with self.assertRaisesRegex(inspector.Rejected, "must explicitly declare hasCode=false"):
+            inspector.check_manifest_elements(elements, {})
+
+    def test_decimal_and_hex_integer_types_decode_without_trusting_raw_text(self):
+        for include_raw in (False, True):
+            for value_type in (0x10, 0x11):
+                for value in (0, 42, 0x7FFFFFFF):
+                    with self.subTest(include_raw=include_raw, value_type=value_type, value=value):
+                        blob, attribute = self.application_attribute(include_raw=include_raw)
+                        struct.pack_into("<BI", blob, attribute + 15, value_type, value)
+                        self.assertEqual(inspector.parse_axml(blob)[1].get("label"), str(value))
 
 
 class PackageGateTests(unittest.TestCase):

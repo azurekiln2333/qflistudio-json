@@ -219,6 +219,7 @@ ANDROID_NAMESPACE = "http://schemas.android.com/apk/res/android"
 UTF8_FLAG = 1 << 8
 ZIP_LOCAL = b"PK\x03\x04"
 ZIP_CENTRAL = b"PK\x01\x02"
+ZIP_DESCRIPTOR = b"PK\x07\x08"
 ZIP_EOCD = b"PK\x05\x06"
 ZIP_EOCD64 = b"PK\x06\x06"
 ZIP_EOCD64_LOCATOR = b"PK\x06\x07"
@@ -480,6 +481,7 @@ class ZipEntry:
     header: int
     data: int
     crc32: int
+    end: int
 
 
 def read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
@@ -554,11 +556,15 @@ def _read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
             (local_flags, local_method) == (flags, method),
             "a ZIP local and central flags or method differ",
         )
+        member_end = data_offset + compressed
         if flags & 8:
             require(
                 local_crc in (0, crc32) and local_compressed in (0, compressed)
                 and local_size in (0, uncompressed),
                 "a ZIP local descriptor size or CRC differs",
+            )
+            member_end = _zip32_descriptor_end(
+                data, member_end, offset, (crc32, compressed, uncompressed)
             )
         else:
             require(
@@ -573,11 +579,29 @@ def _read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
             header=local_offset,
             data=data_offset,
             crc32=crc32,
+            end=member_end,
         )
         position = end
     require(position == offset + size, "the ZIP central directory size is inconsistent")
     _require_no_overlap(entries)
     return entries
+
+
+def _zip32_descriptor_end(
+    data: bytes, position: int, central: int, expected: tuple[int, int, int]
+) -> int:
+    """Match both ZIP32 spellings; a CRC equal to the signature is not a prefix."""
+    ends: list[int] = []
+    if position + 12 <= central and struct.unpack_from("<III", data, position) == expected:
+        ends.append(position + 12)
+    if (
+        position + 16 <= central and data[position : position + 4] == ZIP_DESCRIPTOR
+        and struct.unpack_from("<III", data, position + 4) == expected
+    ):
+        ends.append(position + 16)
+    require(ends, "a ZIP data descriptor is missing, truncated or conflicts with the central record")
+    require(len(ends) == 1, "a ZIP data descriptor has an ambiguous signature")
+    return ends[0]
 
 
 def _find_eocd(data: bytes) -> int:
@@ -592,7 +616,7 @@ def _require_no_overlap(entries: dict[str, ZipEntry]) -> None:
     previous = 0
     for entry in ordered:
         require(entry.header >= previous, "two ZIP members overlap")
-        previous = entry.data + entry.compressed_size
+        previous = entry.end
 
 
 def extract_member(data: bytes, entry: ZipEntry) -> bytes:
