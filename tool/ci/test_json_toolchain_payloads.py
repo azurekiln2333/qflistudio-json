@@ -419,7 +419,9 @@ class PayloadComparisonTests(unittest.TestCase):
         records = (
             (0x000D, struct.pack("<IIHH", 0, 0, 0, 0) + link),
             (0x756E, struct.pack("<I", zlib.crc32(asi)) + asi),
-            (0x7075, struct.pack("<BI", 1, zlib.crc32(name.encode("ascii"))) + b"alternate"),
+            # A matching CRC makes ZipInfo adopt this UTF-8 filename. Keep it
+            # identical so fixture reads reach our strict forbidden-kind check.
+            (0x7075, struct.pack("<BI", 1, zlib.crc32(name.encode("ascii"))) + name.encode("utf-8")),
             (0x0001, struct.pack("<QQ", 4, 4)),
         )
         for target in ("product", "extension"):
