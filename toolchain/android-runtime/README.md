@@ -22,7 +22,7 @@ repository does not compile the VM.
 | Dart source | `dart-lang/sdk` commit `04bcd1036cdc799ac6564988f159ee454d42c822` (tag `3.13.5`, tag object `309cd0cc…`) |
 | Source archive SHA-256 | `2da077bf89f3a14ae5a741728549371d87013265df49b8cace6475bd9ffc59e3` |
 | Termux recipe | `termux/termux-packages` `d0f94da1e578a0c9550a84d408bc8ed0003882ec`, `packages/dart/build.sh`, blob SHA-256 `5aeec239…` |
-| Preserved binary producer | `azurekiln2333/qflistudio-dart` workflow run `36575536133`, commit `1b618029…`. That run built the packages before this repository's run and does not satisfy `producer: null`. |
+| Preserved binary producer | `termux/termux-packages` workflow run `36575536133`, commit `1b618029…`. That run built the packages before this repository's run and does not satisfy `producer: null`. The `azurekiln2333/qflistudio-dart` release mirrors the preserved package bytes. |
 | Recipe command | `./tools/build.py --no-rbe --arch {arm64,x64} --mode release --os android create_sdk` |
 | arm64 package | `dart_3.13.5_aarch64.deb`, 96044396 bytes, `430f2daa…` |
 | x86_64 package | `dart_3.13.5_x86_64.deb`, 137226804 bytes, `5efd7776…` |

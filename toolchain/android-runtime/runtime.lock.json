@@ -32,7 +32,7 @@
       "recipeSha256": "5aeec239aefe2010eef1d6c0120069642e43694f987d06728f762a303fd75e2e",
       "binaryProducer": {
         "kind": "existing-build",
-        "repository": "azurekiln2333/qflistudio-dart",
+        "repository": "termux/termux-packages",
         "revision": "36575536133",
         "revisionKind": "workflow-run-id",
         "commit": "1b6180296c5b6c302f8c9bc9e1ed0b1e6f865c80"
