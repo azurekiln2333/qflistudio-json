@@ -1,0 +1,1418 @@
+"""Cloud-only regressions for the shared JSON Android runtime producer."""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import struct
+import sys
+import tarfile
+import tempfile
+import unittest
+from unittest import mock
+
+if os.environ.get("GITHUB_ACTIONS") != "true":
+    raise RuntimeError("cloud-only: runtime preparation regressions run in GitHub Actions")
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import prepare_json_runtime as runtime
+import record_runtime_staging as receipt_writer
+
+SOURCE = Path(__file__).resolve().parents[2]
+TERMUX_USR = "data/data/com.termux/files/usr"
+RECEIPT_ENVIRONMENT = {
+    "GITHUB_REPOSITORY": "azurekiln2333/qflistudio-json",
+    "GITHUB_SHA": "0" * 40,
+    "GITHUB_REF": "refs/heads/main",
+    "GITHUB_RUN_ID": "100",
+    "GITHUB_RUN_ATTEMPT": "1",
+    "GITHUB_SERVER_URL": "https://github.com",
+}
+
+
+def elf_object(
+    machine: int,
+    *,
+    pie: bool,
+    needs=("libc.so",),
+    align: int = 16384,
+    e_type: int = 3,
+    dynamic_tags: tuple[tuple[int, int], ...] = (),
+) -> bytes:
+    """Build a real ELF64 with PT_LOAD/PT_DYNAMIC/PT_INTERP and DT_NEEDED."""
+    interp = b"/system/bin/linker64\x00"
+    strings = [b"dart_shared_symbol"]
+    offsets = {}
+    for name in needs:
+        place = len(b"\x00".join(strings)) + 1
+        strings.append(name.encode())
+        offsets[name] = place
+    table = b"\x00".join(strings) + b"\x00"
+
+    dyn_off = 0x2000
+    dynamic_length = (len(needs) + 3 + len(dynamic_tags)) * 16
+    strtab = dyn_off + dynamic_length
+    dyn_entries = [(1, offsets[name]) for name in needs]  # DT_NEEDED
+    dyn_entries.append((5, strtab))  # DT_STRTAB
+    dyn_entries.append((0x6FFFFFFB, 0x08000000 if pie else 0))  # DT_FLAGS_1
+    dyn_entries.extend(dynamic_tags)
+    dyn_entries.append((0, 0))
+    dynamic = b"".join(struct.pack("<qQ", tag, value) for tag, value in dyn_entries)
+    assert len(dynamic) == dynamic_length
+    text = b"\x90" * 256
+    phnum = 4
+    phoff = 64
+    headers_size = phoff + phnum * 56
+    text_off = 0x1000
+    segment = dynamic + table
+    size = strtab + len(table)
+
+    ident = b"\x7fELF" + bytes([2, 1, 1, 0]) + b"\x00" * 8
+    # Both fixtures stay ET_DYN; DF_1_PIE and the interpreter decide the kind.
+    header = ident + struct.pack(
+        "<HHIQQQIHHHHHH", e_type, machine, 1, 0, phoff, 0, 0, 64, 56, phnum, 64, 0, 0
+    )
+    phdrs = b""
+    phdrs += struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, headers_size, headers_size, align)
+    phdrs += struct.pack("<IIQQQQQQ", 1, 6, dyn_off, dyn_off, dyn_off, len(segment),
+                         len(segment), align)
+    phdrs += struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dynamic),
+                         len(dynamic), 8)
+    if pie:
+        phdrs += struct.pack("<IIQQQQQQ", 3, 4, text_off, text_off, text_off,
+                             len(interp), len(interp), 1)
+    else:
+        phdrs += struct.pack("<IIQQQQQQ", 1, 4, text_off, text_off, text_off, len(text),
+                             len(text), align)
+    out = bytearray(size)
+    out[0:len(header)] = header
+    out[phoff:phoff + len(phdrs)] = phdrs
+    out[text_off:text_off + len(text)] = text
+    if pie:
+        out[text_off:text_off + len(interp)] = interp
+    out[dyn_off:dyn_off + len(segment)] = segment
+    return bytes(out)
+
+
+def tar_bytes(entries: dict[str, bytes], links: dict[str, str] | None = None) -> bytes:
+    buffer = io.BytesIO()
+    with tarfile.open(fileobj=buffer, mode="w") as archive:
+        seen_dirs: set[str] = set()
+        for name in sorted(entries):
+            parts = name.split("/")[:-1]
+            for index in range(1, len(parts) + 1):
+                directory = "/".join(parts[:index])
+                if directory and directory not in seen_dirs:
+                    seen_dirs.add(directory)
+                    info = tarfile.TarInfo(directory)
+                    info.type = tarfile.DIRTYPE
+                    info.mode = 0o755
+                    archive.addfile(info)
+            info = tarfile.TarInfo(name)
+            payload = entries[name]
+            info.size = len(payload)
+            info.mode = 0o644
+            archive.addfile(info, io.BytesIO(payload))
+        for name, target in sorted((links or {}).items()):
+            info = tarfile.TarInfo(name)
+            info.type = tarfile.SYMTYPE
+            info.linkname = target
+            info.mode = 0o777
+            archive.addfile(info)
+    return buffer.getvalue()
+
+
+def ar_bytes(data: bytes) -> bytes:
+    member = "data.tar"
+    header = f"{member:<16}{0:<12}{0:<6}{0:<6}{100664:<8}{len(data):<10}`\n".encode()
+    padding = b"\n" if len(data) % 2 else b""
+    return b"!<arch>\n" + header + data + padding
+
+
+def sdk_entries(machine: int) -> dict[str, bytes]:
+    root = f"{TERMUX_USR}/lib/dart-sdk"
+    return {
+        f"{root}/bin/dartvm": elf_object(machine, pie=True),
+        f"{root}/bin/dart": elf_object(machine, pie=True),
+        f"{root}/bin/dartaotruntime": elf_object(machine, pie=True),
+        f"{root}/lib/core/core.dart": b"class Object {}\n",
+        f"{root}/lib/_internal/vm_platform.dill": b"not-an-elf-kernel-image",
+        f"{root}/LICENSE": b"BSD 3-Clause\n",
+        f"{root}/version": b"3.13.5\n",
+        f"{root}/bin/dartvm.sym": b"symbol data",
+    }
+
+
+def deb_for(machine: int, size: int = 0, sha: str = "") -> bytes:
+    return ar_bytes(tar_bytes(sdk_entries(machine)))
+
+
+def contract_manifest_rows(inventory: dict) -> list[dict]:
+    """Return only the manifest ``assets.files`` rows, as §4.1 shapes them."""
+    return inventory["manifestAssets"]["files"]
+
+
+class RuntimePreparationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="qfli-json-runtime-test-"))
+        self.app = self.tmp / "app"
+        (self.app / "toolchain").mkdir(parents=True)
+        (self.app / "lib/json").mkdir(parents=True)
+        (self.app / "toolchain/json_worker.dart").write_text(
+            "import '../lib/json/json_toolchain_adapter.dart';\nvoid main() {}\n",
+            encoding="utf-8",
+        )
+        (self.app / "lib/json/json_toolchain_adapter.dart").write_text(
+            "import 'json_workbench.dart';\n", encoding="utf-8"
+        )
+        (self.app / "lib/json/json_workbench.dart").write_text(
+            "class JsonWorkbench {}\n", encoding="utf-8"
+        )
+        self.lock = runtime.load_lock()
+
+    def tearDown(self) -> None:
+        import shutil
+
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_locks(self, arm: bytes, x64: bytes) -> Path:
+        lock = json.loads(json.dumps(self.lock))
+        for abi, payload in (("arm64-v8a", arm), ("x86_64", x64)):
+            package = lock["runtime"]["acquisition"]["packages"][abi]
+            package["size"] = len(payload)
+            package["sha256"] = hashlib.sha256(payload).hexdigest()
+        path = self.tmp / "lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        return path
+
+    def prepare(self, lock_path: Path, *, driver_root: Path | None = None):
+        lock = runtime.load_lock(lock_path)
+        return runtime.prepare(
+            self.tmp / "arm.deb",
+            self.tmp / "x64.deb",
+            self.app,
+            self.tmp / "out",
+            self.tmp / "stage",
+            lock,
+            driver_root=driver_root,
+        )
+
+    def run_prepare(
+        self,
+        entries_arm: dict[str, bytes],
+        entries_x64: dict[str, bytes],
+        *,
+        arm_links: dict[str, str] | None = None,
+        x64_links: dict[str, str] | None = None,
+        driver_root: Path | None = None,
+    ):
+        arm = ar_bytes(tar_bytes(entries_arm, arm_links))
+        x64 = ar_bytes(tar_bytes(entries_x64, x64_links))
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        return self.prepare(self.write_locks(arm, x64), driver_root=driver_root)
+
+    def write_driver_install(
+        self,
+        *,
+        arm: bytes | None = None,
+        x64: bytes | None = None,
+        missing: tuple[str, ...] = (),
+    ) -> Path:
+        root = self.tmp / "driver-install"
+        for abi, machine, payload in (("arm64-v8a", 183, arm), ("x86_64", 62, x64)):
+            directory = root / abi
+            (directory / "notices").mkdir(parents=True)
+            files = {
+                runtime.DRIVER_FILE: payload if payload is not None else elf_object(machine, pie=True),
+                "notices/PicoSHA2-LICENSE": b"PicoSHA2 notice fixture\r\n",
+                "notices/nlohmann-json-LICENSE.MIT": b"nlohmann-json notice fixture\n",
+            }
+            for relative, content in files.items():
+                if f"{abi}/{relative}" not in missing:
+                    (directory / relative).write_bytes(content)
+        return root
+
+    def test_stages_both_abis_and_claims_no_compile(self) -> None:
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        inventory = self.prepare(self.write_locks(arm, x64))
+
+        self.assertEqual([item["abi"] for item in inventory["abis"]], ["arm64-v8a", "x86_64"])
+        out = self.tmp / "out"
+        for abi in ("arm64-v8a", "x86_64"):
+            self.assertTrue((out / "jniLibs" / abi / "libqfli_dartvm.so").is_file())
+            self.assertTrue((out / "assets/qfli-toolchain/data" / abi / "dart-sdk/version").is_file())
+            self.assertTrue(
+                (out / "assets/qfli-toolchain/worker/toolchain/json_worker.dart").is_file()
+            )
+        self.assertTrue(
+            (out / "assets/qfli-toolchain/worker/lib/json/json_workbench.dart").is_file()
+        )
+        record = next(item for item in inventory["abis"][0]["native"] if item["file"] == "libqfli_dartvm.so")
+        self.assertEqual(record["kind"], "pie")
+        evidence = next(
+            item for item in inventory["abis"][0]["nativeEvidence"]
+            if item["file"] == record["file"]
+        )
+        self.assertTrue(evidence["evidence"]["df1Pie"])
+        self.assertFalse(inventory["runtime"]["vmCompiledThisRun"])
+        self.assertIn("acquisition of preserved binaries", inventory["runtime"]["provenance"]["statement"])
+        self.assertIs(inventory["runtime"]["provenance"]["releaseQualified"], False)
+        self.assertEqual(inventory["links"], [])
+        self.assertTrue((out / "SHA256SUMS").is_file())
+        # The producer itself refused a second dart-sdk layer and a declared row
+        # without a staged file, so a passing run proves both.
+        for abi in ("arm64-v8a", "x86_64"):
+            self.assertFalse((out / "assets/qfli-toolchain/data" / abi / "dart-sdk" / "dart-sdk").exists())
+
+    def test_rejects_wrong_package_hash(self) -> None:
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64 + b"tampered")
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_wrong_machine(self) -> None:
+        arm, x64 = deb_for(62), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_shared_vm(self) -> None:
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(183, pie=False)
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        lock_path = self.write_locks(arm, x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(lock_path)
+
+    def test_rejects_16k_misaligned_load(self) -> None:
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(183, pie=True, align=4096)
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_a_fixed_address_executable(self) -> None:
+        # An ET_EXEC classifies as `data`. It must not be staged as a native or
+        # as an asset row, so the accept gate is {pie, shared}.
+        executable = elf_object(183, pie=True, e_type=2)
+        kind, _evidence = runtime.Elf(executable).kind(executable)
+        self.assertEqual(kind, "data")
+        with self.assertRaises(runtime.Blocked):
+            runtime.inspect_native(executable, "arm64-v8a")
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = executable
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_staged_kinds_allow_only_pie_and_shared(self) -> None:
+        self.assertEqual(set(runtime.STAGED_KINDS), {"pie", "shared"})
+        self.assertNotIn("data", runtime.STAGED_KINDS)
+        self.assertNotIn("other", runtime.STAGED_KINDS)
+
+    def test_rejects_unknown_dependency(self) -> None:
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(
+            183, pie=True, needs=("libmystery.so",)
+        )
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_dependency_absent_from_the_sdk(self) -> None:
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(
+            183, pie=True, needs=("libqfli_sibling.so",)
+        )
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_dangling_alias_is_rejected(self) -> None:
+        # extract_sdk admits only a link whose chain ends at a regular file, so a
+        # dangling alias blocks the run instead of being skipped.
+        entries = sdk_entries(183)
+        arm = ar_bytes(
+            tar_bytes(
+                entries,
+                {f"{TERMUX_USR}/lib/dart-sdk/lib/_internal/dangling.dill":
+                    f"/{TERMUX_USR}/lib/dart-sdk/lib/_internal/absent.dill"},
+            )
+        )
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_alias_outside_the_sdk_floor_is_rejected(self) -> None:
+        entries = sdk_entries(183)
+        arm = ar_bytes(
+            tar_bytes(
+                entries,
+                {f"{TERMUX_USR}/lib/dart-sdk/lib/escape.dill": "../../etc/passwd"},
+            )
+        )
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_worker_needing_pub(self) -> None:
+        (self.app / "lib/json/json_toolchain_adapter.dart").write_text(
+            "import 'package:collection/collection.dart';\n", encoding="utf-8"
+        )
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_rejects_nonempty_output(self) -> None:
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        out = self.tmp / "out"
+        out.mkdir()
+        (out / "stale").write_text("x", encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_elf_with_only_a_magic_number_is_rejected(self) -> None:
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/lib/evil.so"] = b"\x7fELF" + b"\x00" * 60
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_scan_rejects_elf_under_data(self) -> None:
+        output = self.tmp / "output"
+        nested = output / "assets/qfli-toolchain/data/arm64-v8a/dart-sdk/lib"
+        nested.mkdir(parents=True)
+        (nested / "evil.so").write_bytes(b"\x7fELF" + b"\x00" * 60)
+        with self.assertRaises(runtime.Blocked):
+            runtime.verify_no_elf_in_data(output)
+
+    def test_lock_is_immutable_and_needs_no_links(self) -> None:
+        lock = runtime.load_lock()
+        self.assertEqual(lock["runtime"]["layoutLinks"], [])
+        self.assertEqual(lock["runtime"]["sdkVersion"], "3.13.5")
+        self.assertEqual(lock["runtime"]["source"]["tag"], "3.13.5")
+        self.assertEqual(lock["provenance"]["classification"], "acquired-preserved-binary")
+        self.assertIs(lock["provenance"]["releaseQualified"], False)
+        self.assertIs(lock["provenance"]["emitsProducerNull"], False)
+        self.assertNotIn("producer", lock["provenance"])
+        self.assertEqual(lock["worker"]["packageResolution"], "none")
+
+    def test_rejects_elf_worker_source(self) -> None:
+        (self.app / "lib/json/json_workbench.dart").write_bytes(
+            elf_object(183, pie=True)
+        )
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        with self.assertRaises(runtime.Blocked):
+            self.prepare(self.write_locks(arm, x64))
+
+    def test_manifest_rows_are_materializable_and_inventory_covered(self) -> None:
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        rows = contract_manifest_rows(inventory)
+        self.assertTrue(rows)
+        for row in rows:
+            # §4.1 File: destination under the leased root, member under the asset root.
+            self.assertTrue(row["path"].startswith(("dart-sdk/", "worker/")))
+            self.assertFalse(row["path"].startswith("jniLibs/"))
+            asset_path = row["source"]["assetPath"]
+            self.assertTrue(asset_path.startswith("qfli-toolchain/"))
+            member = "assets/" + asset_path
+            staged = self.tmp / "out" / member
+            self.assertTrue(staged.is_file(), member)
+            self.assertEqual(staged.stat().st_size, row["size"])
+            self.assertEqual(hashlib.sha256(staged.read_bytes()).hexdigest(), row["sha256"])
+        # The VM stays a native file with its jniLibs label, never an asset row.
+        self.assertFalse(any("dartvm" in row["path"] for row in rows))
+        for abi in ("arm64-v8a", "x86_64"):
+            vm = [
+                item
+                for abi_row in inventory["abis"]
+                if abi_row["abi"] == abi
+                for item in abi_row["native"]
+                if item["file"] == "libqfli_dartvm.so"
+            ]
+            self.assertEqual(len(vm), 1)
+            self.assertEqual(vm[0]["kind"], "pie")
+        sums = (self.tmp / "out" / "SHA256SUMS").read_text(encoding="utf-8")
+        self.assertIn("  runtime-inventory.json\n", sums)
+
+    def test_checksums_fail_when_inventory_is_uncovered(self) -> None:
+        output = self.tmp / "checksums"
+        output.mkdir()
+        (output / "other.txt").write_text("x", encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.write_checksums(output)
+
+    def test_checksums_can_exclude_a_later_written_file(self) -> None:
+        output = self.tmp / "checksums-excluded"
+        output.mkdir()
+        for name in ("runtime-inventory.json", "staging-receipt.json"):
+            (output / name).write_text("{}\n", encoding="utf-8")
+        runtime.write_checksums(output, ("staging-receipt.json",))
+        sums = (output / "SHA256SUMS").read_text(encoding="utf-8")
+        self.assertIn("  runtime-inventory.json\n", sums)
+        self.assertNotIn("staging-receipt.json", sums)
+        self.assertNotIn("SHA256SUMS\n", sums)
+
+    def test_staged_data_path_carries_one_dart_sdk_layer(self) -> None:
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        root = self.tmp / "out" / "assets" / "qfli-toolchain" / "data"
+        for abi in ("arm64-v8a", "x86_64"):
+            # The ABI root holds one dart-sdk child, never a nested dart-sdk tree.
+            self.assertTrue((root / abi / "dart-sdk").is_dir())
+            self.assertFalse((root / abi / "dart-sdk" / "dart-sdk").exists())
+        rows = contract_manifest_rows(inventory)
+        data_rows = [row for row in rows if row["path"].startswith("dart-sdk/")]
+        self.assertTrue(data_rows)
+        for row in data_rows:
+            self.assertNotIn("dart-sdk/dart-sdk/", row["path"])
+            self.assertEqual(
+                row["source"]["assetPath"],
+                "qfli-toolchain/data/" + row["abi"] + "/" + row["path"],
+            )
+            # The declared path and the on-disk path agree exactly.
+            self.assertTrue((root / row["abi"] / row["path"]).is_file(), row["path"])
+
+    def test_data_row_path_keeps_the_original_sdk_spelling(self) -> None:
+        self.assertEqual(runtime.data_row_path("lib/core/core.dart"), "dart-sdk/lib/core/core.dart")
+        self.assertEqual(runtime.data_row_path("lib/_internal/x.dill"), "dart-sdk/lib/_internal/x.dill")
+        self.assertEqual(runtime.data_row_path("lib/_internal/y.dill"), "dart-sdk/lib/_internal/y.dill")
+
+    def test_each_alias_spelling_is_its_own_materialized_path(self) -> None:
+        entries = sdk_entries(183)
+        alias = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform.dill"
+        target = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform_3_13.dill"
+        del entries[alias]
+        entries[target] = b"kernel image"
+        arm = ar_bytes(
+            tar_bytes(
+                entries,
+                {alias: f"/{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform_3_13.dill"},
+            )
+        )
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        inventory = self.prepare(self.write_locks(arm, x64))
+        rows = {
+            (row["path"], row["abi"]): row
+            for row in contract_manifest_rows(inventory)
+        }
+        data_root = self.tmp / "out" / "assets" / "qfli-toolchain" / "data"
+        abi = next(item for item in inventory["abis"] if item["abi"] == "arm64-v8a")
+        self.assertEqual(len(abi["aliases"]), 1)
+        record = abi["aliases"][0]
+        self.assertEqual(record["path"], "dart-sdk/lib/_internal/vm_platform.dill")
+        self.assertEqual(record["target"], "dart-sdk/lib/_internal/vm_platform_3_13.dill")
+        # Both spellings carry a row and a staged file at their own path.
+        for path in (
+            "dart-sdk/lib/_internal/vm_platform.dill",
+            "dart-sdk/lib/_internal/vm_platform_3_13.dill",
+        ):
+            self.assertIn((path, "arm64-v8a"), rows)
+            staged = data_root / "arm64-v8a" / path
+            self.assertTrue(staged.is_file(), path)
+            self.assertFalse(staged.is_symlink())
+            self.assertEqual(staged.read_bytes(), b"kernel image")
+            self.assertEqual(rows[(path, "arm64-v8a")]["size"], len(b"kernel image"))
+            self.assertEqual(
+                rows[(path, "arm64-v8a")]["sha256"], runtime.sha256_bytes(b"kernel image")
+            )
+        all_rows = contract_manifest_rows(inventory)
+        self.assertEqual(len(all_rows), len({(row["path"], row["abi"]) for row in all_rows}))
+
+    def test_a_needed_elf_keeps_its_safe_basename(self) -> None:
+        self.assertIn("libqfli_dartvm.so", runtime.PRESERVED_NATIVE_NAMES)
+        self.assertEqual(
+            runtime.staged_native_name("bin/dartvm", "3.13.5", set()), "libqfli_dartvm.so"
+        )
+        self.assertEqual(
+            runtime.staged_native_name("lib/libfoo.so", "3.13.5", {"libfoo.so"}), "libfoo.so"
+        )
+
+    def test_unsafe_or_incompatible_needed_basenames_are_rejected(self) -> None:
+        for relative, needed in (
+            ("lib/libbad name.so", {"libbad name.so"}),
+            ("lib/foo.so", {"foo.so"}),
+            ("lib/libfoo.so.1", {"libfoo.so.1"}),
+            ("lib/libc.so", {"libc.so"}),
+            ("lib/libqfli_toolchain.so", {"libqfli_toolchain.so"}),
+            ("lib/libqfli_dartvm.so", {"libqfli_dartvm.so"}),
+            ("bin/dartvm", {"dartvm"}),
+        ):
+            with self.subTest(relative=relative):
+                with self.assertRaises(runtime.Blocked):
+                    runtime.staged_native_name(relative, "3.13.5", needed)
+
+    def test_stages_needed_shared_siblings_under_actual_loader_names(self) -> None:
+        arm = sdk_entries(183)
+        sdk_root = f"{TERMUX_USR}/lib/dart-sdk"
+        arm[f"{sdk_root}/bin/dartvm"] = elf_object(183, pie=True, needs=("libfoo.so",))
+        arm[f"{sdk_root}/lib/libfoo.so"] = elf_object(183, pie=False, needs=("libbar.so",))
+        arm[f"{sdk_root}/lib/libbar.so"] = elf_object(183, pie=False)
+        inventory = self.run_prepare(arm, sdk_entries(62))
+        rows = {row["file"]: row for row in inventory["abis"][0]["native"]}
+        for name in ("libfoo.so", "libbar.so"):
+            self.assertEqual(rows[name]["kind"], "shared")
+            self.assertEqual(
+                (self.tmp / "out/jniLibs/arm64-v8a" / name).read_bytes(),
+                arm[f"{sdk_root}/lib/{name}"],
+            )
+        self.assertNotIn(runtime.library_name("lib/libfoo.so", "3.13.5"), rows)
+
+    def test_needed_member_must_be_shared_not_an_executable(self) -> None:
+        arm = sdk_entries(183)
+        root = f"{TERMUX_USR}/lib/dart-sdk"
+        arm[f"{root}/bin/dartvm"] = elf_object(183, pie=True, needs=("libfoo.so",))
+        arm[f"{root}/lib/libfoo.so"] = elf_object(183, pie=True)
+        with self.assertRaisesRegex(runtime.Blocked, "non-shared member libfoo.so"):
+            self.run_prepare(arm, sdk_entries(62))
+
+    def test_two_needed_siblings_cannot_share_a_staged_basename(self) -> None:
+        arm = sdk_entries(183)
+        root = f"{TERMUX_USR}/lib/dart-sdk"
+        arm[f"{root}/bin/dartvm"] = elf_object(183, pie=True, needs=("libfoo.so",))
+        arm[f"{root}/lib/a/libfoo.so"] = elf_object(183, pie=False)
+        arm[f"{root}/lib/b/libfoo.so"] = elf_object(183, pie=False)
+        with self.assertRaisesRegex(runtime.Blocked, "duplicate staged file name libfoo.so"):
+            self.run_prepare(arm, sdk_entries(62))
+
+    def test_renaming_an_unneeded_elf_name_is_allowed(self) -> None:
+        self.assertEqual(
+            runtime.staged_native_name("lib/libfoo.so", "3.13.5", set()),
+            "libqfli_dart_3.13.5_lib_libfoo_so.so",
+        )
+        self.assertEqual(
+            runtime.staged_native_name("lib/libfoo.so", "3.13.5", {"libbar.so"}),
+            "libqfli_dart_3.13.5_lib_libfoo_so.so",
+        )
+
+    def test_a_data_member_cannot_impersonate_a_native_file(self) -> None:
+        # A non-ELF with a native-looking name stays data. It cannot replace
+        # the ELF in jniLibs under the basename the driver opens.
+        self.assertIn("libqfli_dartvm.so", runtime.PRESERVED_NATIVE_NAMES)
+        entries = sdk_entries(183)
+        entries[f"{TERMUX_USR}/lib/dart-sdk/lib/libqfli_dartvm.so"] = b"not an elf"
+        arm = ar_bytes(tar_bytes(entries))
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        inventory = self.prepare(self.write_locks(arm, x64))
+        rows = [row["path"] for row in contract_manifest_rows(inventory)]
+        self.assertIn("dart-sdk/lib/libqfli_dartvm.so", rows)
+        # The staged native VM is untouched and stays the only jniLibs entry
+        # under that name.
+        natives = [
+            item["file"]
+            for abi in inventory["abis"]
+            if abi["abi"] == "arm64-v8a"
+            for item in abi["native"]
+        ]
+        self.assertEqual(natives.count("libqfli_dartvm.so"), 1)
+
+    def test_receipt_regenerates_checksums_covering_itself(self) -> None:
+        self.run_prepare(sdk_entries(183), sdk_entries(62))
+        output = self.tmp / "out"
+        receipt = receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        target = output / receipt_writer.RECEIPT_NAME
+        target.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        lines = receipt_writer.write_checksums(output)
+        listed = {line.split("  ", 1)[1] for line in lines}
+        self.assertIn(receipt_writer.RECEIPT_NAME, listed)
+        self.assertIn("runtime-inventory.json", listed)
+        self.assertNotIn(receipt_writer.SUMS_NAME, listed)
+        # Every staged file except SHA256SUMS appears exactly once.
+        present = {
+            path.relative_to(output).as_posix()
+            for path in output.rglob("*")
+            if path.is_file() and path.name != receipt_writer.SUMS_NAME
+        }
+        self.assertEqual(present, listed)
+        # The recorded digest is the post-write digest, so the check passes.
+        recorded = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in lines}
+        self.assertEqual(
+            recorded[receipt_writer.RECEIPT_NAME],
+            receipt_writer.sha256_file(target),
+        )
+
+    def test_receipt_fails_when_it_cannot_be_covered(self) -> None:
+        output = self.tmp / "empty"
+        output.mkdir()
+        with self.assertRaises(SystemExit):
+            receipt_writer.write_checksums(output)
+
+    def test_alias_metadata_keeps_its_distinct_materialized_destination(self) -> None:
+        entries = sdk_entries(183)
+        alias = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform.dill"
+        real = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform_3_13.dill"
+        del entries[alias]
+        entries[real] = b"kernel image"
+        arm = ar_bytes(
+            tar_bytes(
+                entries,
+                {alias: f"/{TERMUX_USR}/lib/dart-sdk/lib/_internal/vm_platform_3_13.dill"},
+            )
+        )
+        x64 = deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        inventory = self.prepare(self.write_locks(arm, x64))
+        staged = {
+            record["path"]
+            for abi in inventory["abis"]
+            if abi["abi"] == "arm64-v8a"
+            for record in abi["data"]
+        }
+        # Both spellings exist as their own row and their own staged file; the
+        # alias is not folded into the target and is not skipped.
+        self.assertIn("dart-sdk/lib/_internal/vm_platform.dill", staged)
+        self.assertIn("dart-sdk/lib/_internal/vm_platform_3_13.dill", staged)
+        aliases = {
+            item["path"]: item["target"]
+            for abi in inventory["abis"]
+            if abi["abi"] == "arm64-v8a"
+            for item in abi["aliases"]
+        }
+        self.assertEqual(
+            aliases["dart-sdk/lib/_internal/vm_platform.dill"],
+            "dart-sdk/lib/_internal/vm_platform_3_13.dill",
+        )
+        self.assertFalse(any(".dill.dill" in path for path in staged))
+
+    def test_worker_row_must_materialize_under_the_worker_root(self) -> None:
+        lock = json.loads(json.dumps(self.lock))
+        lock["worker"]["sources"] = {
+            "toolchain/json_worker.dart": "toolchain/json_worker.dart",
+        }
+        lock["worker"]["relativeLayout"] = ["toolchain/json_worker.dart"]
+        path = self.tmp / "worker-lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.load_lock(path)
+
+    def test_lock_rejects_a_jni_libs_asset_row(self) -> None:
+        lock = json.loads(json.dumps(self.lock))
+        lock["runtime"]["assetRows"] = [{"path": "jniLibs/arm64-v8a/libqfli_dartvm.so"}]
+        path = self.tmp / "row-lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.load_lock(path)
+
+    def test_lock_emits_no_producer_null_or_release_record(self) -> None:
+        provenance = runtime.load_lock()["provenance"]
+        self.assertEqual(provenance["classification"], "acquired-preserved-binary")
+        self.assertIs(provenance["releaseQualified"], False)
+        self.assertIs(provenance["emitsProducerNull"], False)
+        self.assertIs(provenance["emitsReleaseRecord"], False)
+        self.assertNotIn("producer", provenance)
+        self.assertNotIn("claim", provenance)
+        joined = " ".join(provenance["forbiddenClaims"]).lower()
+        self.assertIn("satisfies producer:null", joined)
+
+        lock = json.loads(json.dumps(self.lock))
+        lock["provenance"]["producer"] = "null"
+        path = self.tmp / "producer-lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.load_lock(path)
+
+    def test_lock_rejects_a_release_qualified_runtime(self) -> None:
+        lock = json.loads(json.dumps(self.lock))
+        lock["provenance"]["releaseQualified"] = True
+        path = self.tmp / "qualified-lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.load_lock(path)
+
+    def test_lock_accepts_the_frozen_provenance_source(self) -> None:
+        # The real lock must load. Its three prose keys are required data, so no
+        # key-substring or sentence rule may reject them.
+        lock = runtime.load_lock(runtime.LOCK_PATH)
+        provenance = lock["provenance"]
+        self.assertEqual(set(provenance), runtime.PROVENANCE_KEYS)
+        self.assertEqual(
+            set(provenance),
+            {
+                "classification",
+                "releaseQualified",
+                "emitsProducerNull",
+                "emitsReleaseRecord",
+                "statement",
+                "notAComplianceClaim",
+                "forbiddenClaims",
+            },
+        )
+        self.assertIsInstance(provenance["statement"], str)
+        self.assertTrue(provenance["notAComplianceClaim"])
+        self.assertTrue(provenance["forbiddenClaims"])
+        self.assertNotIn("producer", provenance)
+
+    def test_lock_rejects_any_extra_public_producer_or_release_key(self) -> None:
+        # Each of these would publish a public producer or release state.
+        for key in (
+            "producer",
+            "producerNull",
+            "producerNullSatisfied",
+            "producerIdentity",
+            "runtimeBuildReceipt",
+            "releaseRecord",
+            "availability",
+            "qualified",
+            "claim",
+            "qualificationClaim",
+            "ProducerNullNote",
+        ):
+            with self.subTest(key=key):
+                lock = json.loads(json.dumps(self.lock))
+                lock["provenance"][key] = "satisfied"
+                path = self.tmp / "extra-lock.json"
+                path.write_text(json.dumps(lock), encoding="utf-8")
+                with self.assertRaises(runtime.Blocked):
+                    runtime.load_lock(path)
+
+    def test_lock_rejects_a_removed_required_provenance_key(self) -> None:
+        for key in ("notAComplianceClaim", "forbiddenClaims", "statement", "emitsReleaseRecord"):
+            with self.subTest(key=key):
+                lock = json.loads(json.dumps(self.lock))
+                del lock["provenance"][key]
+                path = self.tmp / "missing-lock.json"
+                path.write_text(json.dumps(lock), encoding="utf-8")
+                with self.assertRaises(runtime.Blocked):
+                    runtime.load_lock(path)
+
+    def test_lock_rejects_a_non_boolean_provenance_flag(self) -> None:
+        for key in ("releaseQualified", "emitsProducerNull", "emitsReleaseRecord"):
+            for value in (0, "false", None, [False]):
+                with self.subTest(key=key, value=value):
+                    lock = json.loads(json.dumps(self.lock))
+                    lock["provenance"][key] = value
+                    path = self.tmp / "flag-lock.json"
+                    path.write_text(json.dumps(lock), encoding="utf-8")
+                    with self.assertRaises(runtime.Blocked):
+                        runtime.load_lock(path)
+
+    def test_lock_rejects_a_non_object_provenance_block(self) -> None:
+        for value in ([], "acquired-preserved-binary", None, 1):
+            with self.subTest(value=value):
+                lock = json.loads(json.dumps(self.lock))
+                lock["provenance"] = value
+                path = self.tmp / "block-lock.json"
+                path.write_text(json.dumps(lock), encoding="utf-8")
+                with self.assertRaises(runtime.Blocked):
+                    runtime.load_lock(path)
+
+    def test_lock_records_the_acquired_preserved_binary_state(self) -> None:
+        lock = runtime.load_lock()
+        acquisition = lock["runtime"]["acquisition"]
+        self.assertIs(acquisition["upstreamBuildsRunInThisRepository"], False)
+        steps = acquisition["performedInThisRun"].lower()
+        for step in ("download", "sha-256", "staging"):
+            self.assertIn(step, steps)
+        self.assertNotIn("compile", steps)
+        self.assertNotIn("build", steps)
+        self.assertTrue(
+            any(
+                "preserved-binary acquisition proposal is unadopted" in note
+                for note in lock["provenance"]["notAComplianceClaim"]
+            )
+        )
+
+    def test_lock_rejects_a_recorded_build_of_the_upstream_inputs(self) -> None:
+        for recorded in (
+            "download, verify and build the SDK",
+            "compiled from source in this run",
+        ):
+            with self.subTest(recorded=recorded):
+                lock = json.loads(json.dumps(self.lock))
+                lock["runtime"]["acquisition"]["performedInThisRun"] = recorded
+                path = self.tmp / "build-lock.json"
+                path.write_text(json.dumps(lock), encoding="utf-8")
+                with self.assertRaises(runtime.Blocked):
+                    runtime.load_lock(path)
+
+    def test_lock_records_the_amendment4_artifact_id(self) -> None:
+        lock = runtime.load_lock()
+        identifier = lock["runtime"]["layout"]["artifactId"]
+        self.assertEqual(identifier, "formatted-document")
+        self.assertTrue(runtime.opaque_token(identifier))
+        for rejected in ("", " ", "a b", "a\x00b", "\x7f", "é", "a" * 65, "../x/ y"):
+            with self.subTest(rejected=rejected):
+                self.assertFalse(runtime.opaque_token(rejected))
+        for accepted in ("!", "~", "/", "\\", ":", '"', "a" * 64, "../x"):
+            with self.subTest(accepted=accepted):
+                self.assertTrue(runtime.opaque_token(accepted))
+        for value in (None, 1, True, ["a"], {"id": "a"}):
+            with self.subTest(value=value):
+                self.assertFalse(runtime.opaque_token(value))
+
+        lock = json.loads(json.dumps(self.lock))
+        lock["runtime"]["layout"]["artifactId"] = "formatted document"
+        path = self.tmp / "artifact-lock.json"
+        path.write_text(json.dumps(lock), encoding="utf-8")
+        with self.assertRaises(runtime.Blocked):
+            runtime.load_lock(path)
+
+    def test_inventory_carries_an_opaque_artifact_id(self) -> None:
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        identifier = inventory["runtime"]["artifactId"]
+        self.assertEqual(identifier, runtime.load_lock()["runtime"]["layout"]["artifactId"])
+        self.assertTrue(runtime.opaque_token(identifier))
+        self.assertNotIn("/", identifier)
+        self.assertIs(inventory["runtime"]["vmCompiledThisRun"], False)
+        provenance = inventory["runtime"]["provenance"]
+        self.assertEqual(provenance["classification"], "acquired-preserved-binary")
+        self.assertIs(provenance["releaseQualified"], False)
+        self.assertIs(provenance["emitsProducerNull"], False)
+        self.assertNotIn("producer", provenance)
+
+    def test_receipt_records_availability_false(self) -> None:
+        self.run_prepare(sdk_entries(183), sdk_entries(62))
+        receipt = receipt_writer.build_receipt(self.tmp / "out", dict(RECEIPT_ENVIRONMENT))
+        for key in (
+            "vmCompiledThisRun",
+            "releaseQualified",
+            "producerNullSatisfied",
+            "emitsProducerNull",
+        ):
+            with self.subTest(key=key):
+                self.assertIs(receipt["qualification"][key], False)
+        self.assertEqual(receipt["qualification"]["classification"], "acquired-preserved-binary")
+        self.assertEqual(receipt["qualification"]["availability"], "not-advertised")
+        self.assertTrue(receipt["qualification"]["availabilityReason"])
+        self.assertEqual(receipt["runtime"]["artifactId"], "formatted-document")
+        self.assertNotIn("producer", receipt["runtime"]["provenance"])
+        self.assertNotIn("producer", receipt["qualification"])
+
+    def test_receipt_refuses_a_qualified_inventory(self) -> None:
+        self.run_prepare(sdk_entries(183), sdk_entries(62))
+        inventory_path = self.tmp / "out" / "runtime-inventory.json"
+        inventory = json.loads(inventory_path.read_text(encoding="utf-8"))
+        inventory["runtime"]["provenance"]["releaseQualified"] = True
+        inventory_path.write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            receipt_writer.build_receipt(self.tmp / "out", dict(RECEIPT_ENVIRONMENT))
+
+    def test_staged_sibling_names_carry_the_sdk_version(self) -> None:
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        names = [
+            item["file"]
+            for abi in inventory["abis"]
+            for item in abi["native"]
+        ]
+        self.assertIn("libqfli_dartvm.so", names)
+        for name in names:
+            if name != "libqfli_dartvm.so":
+                self.assertTrue(name.startswith("libqfli_dart_3.13.5_"), name)
+        identities = [
+            (abi["abi"], item["file"])
+            for abi in inventory["abis"]
+            for item in abi["native"]
+        ]
+        self.assertEqual(len(identities), len(set(identities)))
+
+    def test_inventory_serializes_exact_native_evidence_without_payloads(self) -> None:
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        serialized = json.dumps(inventory)
+        self.assertEqual(json.loads(serialized), inventory)
+        written = json.loads((self.tmp / "out/runtime-inventory.json").read_text(encoding="utf-8"))
+        self.assertEqual(written, inventory)
+        for entry in written["abis"]:
+            rows = {row["file"]: row for row in entry["native"]}
+            for record in entry["nativeEvidence"]:
+                self.assertNotIn("payload", record)
+                staged = self.tmp / "out/jniLibs" / entry["abi"] / record["file"]
+                payload = staged.read_bytes()
+                self.assertEqual(record["size"], len(payload))
+                self.assertEqual(record["sha256"], runtime.sha256_bytes(payload))
+                self.assertEqual(record["size"], rows[record["file"]]["size"])
+                _elf, kind, evidence = runtime.inspect_native(payload, entry["abi"])
+                self.assertEqual(record["kind"], kind)
+                self.assertEqual(record["evidence"], evidence)
+
+    def test_alias_chain_materializes_every_original_path_without_links(self) -> None:
+        root = f"{TERMUX_USR}/lib/dart-sdk"
+        inventory = self.run_prepare(
+            sdk_entries(183), sdk_entries(62),
+            arm_links={
+                f"{root}/lib/_internal/a.dill": "b.dill",
+                f"{root}/lib/_internal/b.dill": "vm_platform.dill",
+            },
+        )
+        entry = inventory["abis"][0]
+        rows = {row["path"]: row for row in entry["data"]}
+        data_root = self.tmp / "out/assets/qfli-toolchain/data/arm64-v8a"
+        for name in ("a.dill", "b.dill", "vm_platform.dill"):
+            relative = "dart-sdk/lib/_internal/" + name
+            self.assertIn(relative, rows)
+            path = data_root / relative
+            self.assertFalse(path.is_symlink())
+            self.assertEqual(path.read_bytes(), b"not-an-elf-kernel-image")
+        self.assertEqual(len(entry["data"]), len(rows))
+        self.assertEqual(entry["links"], [])
+
+    def test_dot_prefixed_archive_alias_keeps_its_original_sdk_path(self) -> None:
+        root = f"{TERMUX_USR}/lib/dart-sdk"
+        arm = {"./" + name: payload for name, payload in sdk_entries(183).items()}
+        inventory = self.run_prepare(
+            arm, sdk_entries(62),
+            arm_links={f"./{root}/lib/_internal/alias.dill": "vm_platform.dill"},
+        )
+        entry = inventory["abis"][0]
+        relative = "dart-sdk/lib/_internal/alias.dill"
+        rows = [row for row in entry["data"] if row["path"] == relative]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(
+            (self.tmp / "out/assets/qfli-toolchain/data/arm64-v8a" / relative).read_bytes(),
+            b"not-an-elf-kernel-image",
+        )
+        self.assertIn({
+            "path": relative, "target": "dart-sdk/lib/_internal/vm_platform.dill",
+        }, entry["aliases"])
+
+    def test_alias_cycle_is_rejected(self) -> None:
+        root = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal"
+        with self.assertRaisesRegex(runtime.Blocked, "archive link chain loops"):
+            self.run_prepare(
+                sdk_entries(183), sdk_entries(62),
+                arm_links={f"{root}/a.dill": "b.dill", f"{root}/b.dill": "a.dill"},
+            )
+
+    def test_alias_to_an_existing_file_outside_the_sdk_is_rejected(self) -> None:
+        arm = sdk_entries(183)
+        arm[f"{TERMUX_USR}/etc/outside"] = b"outside SDK"
+        with self.assertRaisesRegex(runtime.Blocked, "outside the SDK root"):
+            self.run_prepare(
+                arm, sdk_entries(62),
+                arm_links={f"{TERMUX_USR}/lib/dart-sdk/lib/outside": "../../../etc/outside"},
+            )
+
+    def test_driver_root_stages_exact_two_abi_drivers_and_common_notices(self) -> None:
+        driver_root = self.write_driver_install(
+            arm=elf_object(183, pie=True) + b"arm driver bytes",
+            x64=elf_object(62, pie=True) + b"x64 driver bytes",
+        )
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        output = self.tmp / "out"
+        for entry in inventory["abis"]:
+            abi = entry["abi"]
+            native = {row["file"]: row for row in entry["native"]}
+            payload = (driver_root / abi / runtime.DRIVER_FILE).read_bytes()
+            row = native[runtime.DRIVER_FILE]
+            self.assertEqual(row, {
+                "file": runtime.DRIVER_FILE, "abi": abi, "kind": "pie",
+                "size": len(payload), "sha256": runtime.sha256_bytes(payload),
+            })
+            staged = output / "jniLibs" / abi / runtime.DRIVER_FILE
+            self.assertFalse(staged.is_symlink())
+            self.assertEqual(staged.read_bytes(), payload)
+            self.assertEqual(
+                {path.name for path in staged.parent.iterdir() if path.is_file()}, set(native)
+            )
+            evidence = next(row for row in entry["nativeEvidence"] if row["file"] == runtime.DRIVER_FILE)
+            self.assertEqual(evidence["sourcePath"], f"{abi}/{runtime.DRIVER_FILE}")
+            self.assertEqual(evidence["sha256"], row["sha256"])
+            self.assertEqual(evidence["size"], row["size"])
+            self.assertTrue(evidence["evidence"]["df1Pie"])
+            self.assertNotIn("payload", evidence)
+        notices = [row for row in contract_manifest_rows(inventory) if row["path"].startswith("notices/")]
+        self.assertEqual(len(notices), 2)
+        for row in notices:
+            self.assertEqual(row["abi"], "common")
+            self.assertEqual(row["source"], {"assetPath": "qfli-toolchain/" + row["path"]})
+            payload = (driver_root / "arm64-v8a" / row["path"]).read_bytes()
+            self.assertEqual((output / "assets/qfli-toolchain" / row["path"]).read_bytes(), payload)
+            self.assertEqual(row["size"], len(payload))
+            self.assertEqual(row["sha256"], runtime.sha256_bytes(payload))
+        self.assertEqual(json.loads((output / "runtime-inventory.json").read_text(encoding="utf-8")), inventory)
+        sums = (output / "SHA256SUMS").read_text(encoding="utf-8")
+        for abi in runtime.ABIS:
+            self.assertIn(f"  jniLibs/{abi}/{runtime.DRIVER_FILE}\n", sums)
+        for name in runtime.DRIVER_NOTICES:
+            self.assertIn(f"  assets/qfli-toolchain/notices/{name}\n", sums)
+
+    def test_no_driver_prepares_only_source_inventory_and_generator_rejects(self) -> None:
+        import generate_json_toolchain_manifest as generator
+
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62))
+        for entry in inventory["abis"]:
+            self.assertFalse(any(row["file"] == runtime.DRIVER_FILE for row in entry["native"]))
+        self.assertFalse(any(row["path"].startswith("notices/") for row in contract_manifest_rows(inventory)))
+        with self.assertRaisesRegex(generator.inspector.Rejected, "lacks the pie driver"):
+            generator.runtime_native_rows(inventory, self.tmp / "out")
+
+    def test_driver_root_requires_both_abi_files(self) -> None:
+        driver_root = self.write_driver_install(missing=(f"x86_64/{runtime.DRIVER_FILE}",))
+        with self.assertRaisesRegex(runtime.Blocked, "driver input libqfli_toolchain.so is missing"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_missing_driver_root_is_rejected(self) -> None:
+        with self.assertRaisesRegex(runtime.Blocked, "driver root must be a regular directory"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=self.tmp / "absent")
+
+    def test_driver_root_rejects_wrong_abi(self) -> None:
+        driver_root = self.write_driver_install(x64=elf_object(183, pie=True))
+        with self.assertRaisesRegex(runtime.Blocked, "ELF machine 183 is not the selected ABI"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_non_pie(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=False))
+        with self.assertRaisesRegex(runtime.Blocked, "driver is not a proven PIE"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_an_elf_without_df1_pie(self) -> None:
+        driver = bytearray(elf_object(183, pie=True))
+        # libc need + DT_STRTAB + DT_FLAGS_1: retain PT_INTERP, clear the flag.
+        struct.pack_into("<Q", driver, 0x2000 + 2 * 16 + 8, 0)
+        driver_root = self.write_driver_install(arm=bytes(driver))
+        with self.assertRaisesRegex(runtime.Blocked, "ELF is neither a PIE nor a shared object"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_fixed_address_executable(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=True, e_type=2))
+        with self.assertRaisesRegex(runtime.Blocked, "ELF is neither a PIE nor a shared object"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_non_16k_alignment(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=True, align=4096))
+        with self.assertRaisesRegex(runtime.Blocked, "ELF lacks 16 KiB load alignment"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_unknown_dependency(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=True, needs=("libmissing.so",)))
+        with self.assertRaisesRegex(runtime.Blocked, "depends on unknown library libmissing.so"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_dependency_preserves_a_shared_sdk_basename(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=True, needs=("libfoo.so",)))
+        arm = sdk_entries(183)
+        payload = elf_object(183, pie=False)
+        arm[f"{TERMUX_USR}/lib/dart-sdk/lib/libfoo.so"] = payload
+        inventory = self.run_prepare(arm, sdk_entries(62), driver_root=driver_root)
+        native = {row["file"]: row for row in inventory["abis"][0]["native"]}
+        self.assertIn(runtime.DRIVER_FILE, native)
+        self.assertEqual(native["libfoo.so"]["kind"], "shared")
+        self.assertEqual((self.tmp / "out/jniLibs/arm64-v8a/libfoo.so").read_bytes(), payload)
+
+    def test_driver_root_requires_both_notices_for_each_abi(self) -> None:
+        driver_root = self.write_driver_install(missing=("x86_64/notices/PicoSHA2-LICENSE",))
+        with self.assertRaisesRegex(runtime.Blocked, "driver input notices/PicoSHA2-LICENSE is missing"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_notice_byte_conflicts(self) -> None:
+        driver_root = self.write_driver_install()
+        # Even newline-only differences conflict: no decode/re-encode is allowed.
+        (driver_root / "x86_64/notices/PicoSHA2-LICENSE").write_bytes(b"PicoSHA2 notice fixture\n")
+        with self.assertRaisesRegex(runtime.Blocked, "driver notices differ between ABIs"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_root_rejects_elf_notice_bytes(self) -> None:
+        driver_root = self.write_driver_install()
+        (driver_root / "arm64-v8a/notices/PicoSHA2-LICENSE").write_bytes(elf_object(183, pie=True))
+        with self.assertRaisesRegex(runtime.Blocked, "driver notice PicoSHA2-LICENSE is an ELF object"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_driver_is_not_recovered_from_previous_output(self) -> None:
+        driver_root = self.write_driver_install()
+        old_driver = self.tmp / "out/jniLibs/arm64-v8a" / runtime.DRIVER_FILE
+        old_driver.parent.mkdir(parents=True)
+        old_driver.write_bytes(elf_object(183, pie=True))
+        with self.assertRaisesRegex(runtime.Blocked, "output directory must be absent or empty"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_receipt_and_final_sums_cover_driver_notices_and_generated_bytes(self) -> None:
+        driver_root = self.write_driver_install()
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        output = self.tmp / "out"
+        for name in ("manifest.json", "capabilities.json"):
+            # Synthetic generated documents test finalization ordering only.
+            (output / "assets/qfli-toolchain" / name).write_bytes(b"{}\n")
+        receipt = receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        self.assertEqual(receipt["driver"], inventory["driver"])
+        self.assertEqual(receipt["manifestAssets"], inventory["manifestAssets"])
+        for entry, original in zip(receipt["abis"], inventory["abis"]):
+            self.assertEqual(entry["nativeEvidence"], original["nativeEvidence"])
+        target = output / receipt_writer.RECEIPT_NAME
+        runtime.write_json(target, receipt)
+        # Re-reading must not inventory an old receipt inside its replacement.
+        repeated = receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        self.assertEqual(repeated["files"], receipt["files"])
+        runtime.write_json(target, repeated)
+        lines = receipt_writer.write_checksums(output)
+        listed = {line.split("  ", 1)[1]: line.split("  ", 1)[0] for line in lines}
+        receipt_files = {row["path"]: row for row in receipt["files"]}
+        self.assertNotIn(receipt_writer.RECEIPT_NAME, receipt_files)
+        self.assertNotIn(receipt_writer.SUMS_NAME, receipt_files)
+        present = {
+            path.relative_to(output).as_posix()
+            for path in output.rglob("*") if path.is_file()
+        }
+        self.assertEqual(set(listed), present - {receipt_writer.SUMS_NAME})
+        self.assertEqual(set(receipt_files), set(listed) - {receipt_writer.RECEIPT_NAME})
+        for relative, digest in listed.items():
+            payload = (output / relative).read_bytes()
+            self.assertEqual(digest, runtime.sha256_bytes(payload))
+            if relative in receipt_files:
+                self.assertEqual(receipt_files[relative]["sha256"], digest)
+                self.assertEqual(receipt_files[relative]["size"], len(payload))
+
+    def test_preflight_scratch_cannot_overlap_the_output_tree(self) -> None:
+        arm, x64 = deb_for(183), deb_for(62)
+        (self.tmp / "arm.deb").write_bytes(arm)
+        (self.tmp / "x64.deb").write_bytes(x64)
+        lock = runtime.load_lock(self.write_locks(arm, x64))
+        output = self.tmp / "out"
+        for scratch in (output, output / "scratch", self.tmp):
+            with self.subTest(scratch=scratch):
+                with self.assertRaisesRegex(runtime.Blocked, "scratch and output directories must not overlap"):
+                    runtime.prepare(
+                        self.tmp / "arm.deb", self.tmp / "x64.deb", self.app,
+                        output, scratch, lock,
+                    )
+                self.assertFalse(output.exists())
+
+    def test_materialized_budget_counts_every_alias_before_either_abi_is_written(self) -> None:
+        arm, x64 = sdk_entries(183), sdk_entries(62)
+        root = f"{TERMUX_USR}/lib/dart-sdk/lib/_internal"
+        payload = b"kernel" * 4096
+        x64[f"{root}/large.dill"] = payload
+        # All regular archive bytes fit. The five materialized alias copies do
+        # not; keep the budget small instead of allocating multi-GiB fixtures.
+        cap = sum(map(len, x64.values())) + 2 * len(payload)
+        links = {f"{root}/alias-{index}.dill": "large.dill" for index in range(5)}
+        with mock.patch.object(runtime, "MAX_TOTAL_BYTES", cap):
+            with self.assertRaisesRegex(runtime.Blocked, "x86_64: materialized bytes exceed"):
+                self.run_prepare(arm, x64, x64_links=links)
+        # The x64 preflight happens before arm64/native/common output too.
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_materialized_budget_includes_native_driver_worker_and_notices(self) -> None:
+        driver_root = self.write_driver_install()
+        arm, x64 = sdk_entries(183), sdk_entries(62)
+        selected = sum(len(payload) for path, payload in arm.items() if not path.endswith(".sym"))
+        common = sum(
+            (self.app / source).stat().st_size
+            for source in self.lock["worker"]["sources"].values()
+        ) + sum((driver_root / "arm64-v8a/notices" / name).stat().st_size for name in runtime.DRIVER_NOTICES)
+        cap = selected + (driver_root / "arm64-v8a" / runtime.DRIVER_FILE).stat().st_size + common - 1
+        self.assertLess(sum(map(len, arm.values())), cap)
+        with mock.patch.object(runtime, "MAX_TOTAL_BYTES", cap):
+            with self.assertRaisesRegex(runtime.Blocked, "arm64-v8a: materialized bytes exceed"):
+                self.run_prepare(arm, x64, driver_root=driver_root)
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_materialized_budget_is_per_selected_abi_and_accepts_exact_limit(self) -> None:
+        driver_root = self.write_driver_install()
+        arm, x64 = sdk_entries(183), sdk_entries(62)
+        selected = sum(len(payload) for path, payload in arm.items() if not path.endswith(".sym"))
+        common = sum(
+            (self.app / source).stat().st_size
+            for source in self.lock["worker"]["sources"].values()
+        ) + sum((driver_root / "arm64-v8a/notices" / name).stat().st_size for name in runtime.DRIVER_NOTICES)
+        cap = selected + (driver_root / "arm64-v8a" / runtime.DRIVER_FILE).stat().st_size + common
+        with mock.patch.object(runtime, "MAX_TOTAL_BYTES", cap):
+            inventory = self.run_prepare(arm, x64, driver_root=driver_root)
+        for entry in inventory["abis"]:
+            total = sum(row["size"] for row in entry["native"]) + sum(
+                row["size"] for row in contract_manifest_rows(inventory)
+                if row["abi"] in (entry["abi"], "common")
+            )
+            self.assertEqual(total, cap)
+
+    def test_materialized_file_budget_includes_aliases_and_common_files(self) -> None:
+        payload = self.tmp / "materialized-input"
+        payload.write_bytes(b"x")
+        inputs = {
+            abi: ("3.13.5", [("target", payload), ("alias", payload)], {"alias": "target"})
+            for abi in runtime.ABIS
+        }
+        with mock.patch.object(runtime, "MAX_MEMBERS", 3):
+            with self.assertRaisesRegex(runtime.Blocked, "materialized files exceed"):
+                runtime.preflight_materialized(
+                    inputs, {"worker/entry": b"w"}, {}, {"notice": b"n"}
+                )
+        self.assertFalse((self.tmp / "out").exists())
+
+    def test_rejects_text_relocations_in_either_dynamic_encoding(self) -> None:
+        for tags in (((22, 0),), ((30, 0x4),), ((30, 0x4), (30, 0)), ((22, 0), (30, 0))):
+            with self.subTest(tags=tags):
+                payload = elf_object(183, pie=True, dynamic_tags=tags)
+                self.assertTrue(runtime.Elf(payload).dynamic(payload)[1])
+                with self.assertRaisesRegex(runtime.Blocked, "ELF carries a text relocation"):
+                    runtime.inspect_native(payload, "arm64-v8a")
+
+    def test_dynamic_flags_without_textrel_keep_the_elf_accepted(self) -> None:
+        payload = elf_object(183, pie=True, dynamic_tags=((30, 0x8),))
+        _elf, kind, evidence = runtime.inspect_native(payload, "arm64-v8a")
+        self.assertEqual(kind, "pie")
+        self.assertFalse(evidence["textRelocations"])
+
+    def test_sdk_df_textrel_is_rejected(self) -> None:
+        arm = sdk_entries(183)
+        arm[f"{TERMUX_USR}/lib/dart-sdk/bin/dartvm"] = elf_object(
+            183, pie=True, dynamic_tags=((30, 0x4),)
+        )
+        with self.assertRaisesRegex(runtime.Blocked, "ELF carries a text relocation"):
+            self.run_prepare(arm, sdk_entries(62))
+
+    def test_driver_df_textrel_is_rejected(self) -> None:
+        driver_root = self.write_driver_install(arm=elf_object(183, pie=True, dynamic_tags=((30, 0x4),)))
+        with self.assertRaisesRegex(runtime.Blocked, "ELF carries a text relocation"):
+            self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+
+    def test_receipt_rejects_changed_native_worker_data_and_common_notice_bytes(self) -> None:
+        driver_root = self.write_driver_install()
+        self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        output = self.tmp / "out"
+        receipt = receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        target = output / receipt_writer.RECEIPT_NAME
+        runtime.write_json(target, receipt)
+        receipt_writer.write_checksums(output)
+        frozen_receipt, frozen_sums = target.read_bytes(), (output / "SHA256SUMS").read_bytes()
+        for relative in (
+            "jniLibs/arm64-v8a/libqfli_dartvm.so",
+            "jniLibs/x86_64/libqfli_toolchain.so",
+            "assets/qfli-toolchain/worker/toolchain/json_worker.dart",
+            "assets/qfli-toolchain/data/arm64-v8a/dart-sdk/lib/core/core.dart",
+            "assets/qfli-toolchain/notices/PicoSHA2-LICENSE",
+            "assets/qfli-toolchain/notices/nlohmann-json-LICENSE.MIT",
+        ):
+            with self.subTest(relative=relative):
+                path = output / relative
+                original = path.read_bytes()
+                # Preserve size so SHA-256, not just length, must detect it.
+                path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+                try:
+                    with self.assertRaisesRegex(SystemExit, "inventoried file bytes differ"):
+                        receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+                    with self.assertRaisesRegex(SystemExit, "inventoried file bytes differ"):
+                        receipt_writer.write_checksums(output)
+                    self.assertEqual(target.read_bytes(), frozen_receipt)
+                    self.assertEqual((output / "SHA256SUMS").read_bytes(), frozen_sums)
+                finally:
+                    path.write_bytes(original)
+
+    def test_receipt_rejects_missing_native_worker_data_and_common_notices(self) -> None:
+        driver_root = self.write_driver_install()
+        self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        output = self.tmp / "out"
+        runtime.write_json(
+            output / receipt_writer.RECEIPT_NAME,
+            receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT)),
+        )
+        for index, relative in enumerate((
+            "jniLibs/arm64-v8a/libqfli_dartvm.so",
+            "jniLibs/x86_64/libqfli_toolchain.so",
+            "assets/qfli-toolchain/worker/toolchain/json_worker.dart",
+            "assets/qfli-toolchain/data/x86_64/dart-sdk/version",
+            "assets/qfli-toolchain/notices/PicoSHA2-LICENSE",
+            "assets/qfli-toolchain/notices/nlohmann-json-LICENSE.MIT",
+        )):
+            with self.subTest(relative=relative):
+                path = output / relative
+                hidden = self.tmp / f"missing-{index}"
+                path.rename(hidden)
+                try:
+                    with self.assertRaisesRegex(SystemExit, "staging-receipt-blocked"):
+                        receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+                    with self.assertRaisesRegex(SystemExit, "staging-receipt-blocked"):
+                        receipt_writer.write_checksums(output)
+                finally:
+                    hidden.rename(path)
+
+    def test_receipt_rejects_stale_native_evidence_asset_and_worker_rows(self) -> None:
+        driver_root = self.write_driver_install()
+        inventory = self.run_prepare(sdk_entries(183), sdk_entries(62), driver_root=driver_root)
+        output = self.tmp / "out"
+        target = output / "runtime-inventory.json"
+        for section in ("native", "nativeEvidence", "manifestAssets", "worker", "data", "elfEvidence"):
+            with self.subTest(section=section):
+                stale = json.loads(json.dumps(inventory))
+                if section == "native":
+                    stale["abis"][0]["native"][0]["size"] += 1
+                elif section == "nativeEvidence":
+                    stale["abis"][0]["nativeEvidence"][0]["sha256"] = "0" * 64
+                elif section == "manifestAssets":
+                    row = next(row for row in stale["manifestAssets"]["files"] if row["path"].startswith("notices/"))
+                    row["sha256"] = "0" * 64
+                elif section == "worker":
+                    stale["worker"]["files"][0]["sha256"] = "0" * 64
+                elif section == "data":
+                    stale["abis"][0]["data"][0]["size"] += 1
+                else:
+                    stale["abis"][0]["nativeEvidence"][0]["evidence"]["needed"] = ["libmissing.so"]
+                runtime.write_json(target, stale)
+                with self.assertRaisesRegex(SystemExit, "staging-receipt-blocked"):
+                    receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        runtime.write_json(target, inventory)
+
+    def test_final_sums_reject_a_stale_receipt_row_even_when_inventory_is_current(self) -> None:
+        self.run_prepare(sdk_entries(183), sdk_entries(62))
+        output = self.tmp / "out"
+        receipt = receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT))
+        receipt["worker"]["files"][0]["sha256"] = "0" * 64
+        runtime.write_json(output / receipt_writer.RECEIPT_NAME, receipt)
+        with self.assertRaisesRegex(SystemExit, "inventoried file bytes differ"):
+            receipt_writer.write_checksums(output)
+
+    def test_final_sums_reject_changes_to_generated_bytes_after_receipt(self) -> None:
+        self.run_prepare(sdk_entries(183), sdk_entries(62))
+        output = self.tmp / "out"
+        generated = output / "assets/qfli-toolchain/manifest.json"
+        generated.write_bytes(b"{}\n")
+        runtime.write_json(
+            output / receipt_writer.RECEIPT_NAME,
+            receipt_writer.build_receipt(output, dict(RECEIPT_ENVIRONMENT)),
+        )
+        generated.write_bytes(b"[]\n")
+        with self.assertRaisesRegex(SystemExit, "inventoried file bytes differ"):
+            receipt_writer.write_checksums(output)
+
+    def test_cli_requires_cloud(self) -> None:
+        original = os.environ.pop("GITHUB_ACTIONS", None)
+        try:
+            with self.assertRaises(SystemExit):
+                runtime.main(["--arm64-deb", "a", "--x64-deb", "b", "--app-dir", "c",
+                              "--output-dir", "d"])
+        finally:
+            if original is not None:
+                os.environ["GITHUB_ACTIONS"] = original
+
+
+if __name__ == "__main__":
+    unittest.main()
