@@ -12,6 +12,7 @@ import re
 import stat
 import subprocess
 import tarfile
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -35,6 +36,7 @@ PRODUCER_JOB = "build-android-sdk"
 MAX_FILE_BYTES = 512 * 1024**2
 MAX_TREE_BYTES = 2 * 1024**3
 MAX_FILES = 100_000
+MAX_INTEGRITY_JSON_BYTES = 64 * 1024
 HEX40 = re.compile(r"[0-9a-f]{40}\Z")
 HEX64 = re.compile(r"[0-9a-f]{64}\Z")
 INSTANCE = re.compile(r"(?:[0-9a-f]{40}|[A-Za-z0-9_-]{43,44})\Z")
@@ -242,9 +244,87 @@ def verify_declared_git_dependencies(gclient: list[str], workspace: Path, resolv
         require(declared.get(path) == item, f"Git dependency does not match immutable DEPS: {path}")
 
 
+def verify_cipd_integrity(client: Path, workspace: Path, expected: dict) -> None:
+    """Check the exact copy-mode deployment without applying CIPD actions."""
+    require(isinstance(expected, dict) and expected, "CIPD integrity inventory is absent")
+    require(all(isinstance(directory, str) for directory in expected),
+            "CIPD integrity directory is invalid")
+    lines = ["$ParanoidMode CheckIntegrity", "$OverrideInstallMode copy", ""]
+    count = 0
+    for directory, rows in sorted(expected.items()):
+        require(isinstance(directory, str)
+                and re.fullmatch(r"sdk/[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", directory) is not None
+                and all(part not in (".", "..") for part in directory.split("/")),
+                "CIPD integrity directory is invalid")
+        require(isinstance(rows, list) and rows, "CIPD integrity pins are absent")
+        pins = {}
+        for row in rows:
+            require(isinstance(row, dict) and set(row) == {"package", "instanceId"},
+                    "CIPD integrity pin fields differ")
+            package, instance = row["package"], row["instanceId"]
+            require(isinstance(package, str)
+                    and re.fullmatch(r"[a-z0-9_+.-]+(?:/[a-z0-9_+.-]+)+", package) is not None
+                    and all(part not in (".", "..") for part in package.split("/")),
+                    "CIPD integrity package is invalid")
+            require(isinstance(instance, str) and INSTANCE.fullmatch(instance),
+                    "CIPD integrity instance is not immutable")
+            require(package not in pins, "CIPD integrity package repeats in a directory")
+            pins[package] = instance
+            count += 1
+        lines.append("@Subdir " + directory)
+        lines.extend(f"{package} {instance}" for package, instance in sorted(pins.items()))
+        lines.append("")
+    payload = "\n".join(lines)
+    require(count <= MAX_FILES and len(payload) <= 8 * 1024**2,
+            "CIPD integrity ensure file exceeds bound")
+    checkout = workspace.resolve(strict=True)
+    source = Path(__file__).resolve().parents[2]
+    require(not checkout.parent.is_relative_to(source),
+            "CIPD integrity scratch must be outside the source checkout")
+    # A private sibling of the SDK workspace is neither source nor an exported
+    # SDK/artifact. Cleanup also runs when the check fails; no ensure is applied.
+    with tempfile.TemporaryDirectory(prefix="json-cipd-integrity-", dir=checkout.parent) as temporary:
+        scratch = Path(temporary).resolve(strict=True)
+        require(not scratch.is_relative_to(source) and not scratch.is_relative_to(checkout),
+                "CIPD integrity scratch overlaps source or SDK checkout")
+        ensure_file, result_file = scratch / "packages.ensure", scratch / "check.json"
+        require(not result_file.exists() and not result_file.is_symlink(),
+                "CIPD integrity output already exists")
+        with ensure_file.open("x", encoding="ascii", newline="\n") as stream:
+            stream.write(payload)
+        argv = [str(client), "puppet-check-updates", "-root", str(checkout),
+                "-ensure-file", str(ensure_file), "-json-output", str(result_file), "-disable-network"]
+        print("sdk-build: " + json.dumps(argv), flush=True)
+        started = time.time_ns()
+        completed = subprocess.run(argv, cwd=checkout, check=False, text=True, stdin=subprocess.DEVNULL)
+        # This pinned CLI returns 5 only for no actions. Zero means pending
+        # actions OR a fatal error, and even 5 can mask a JSON-output error.
+        require(type(completed.returncode) is int and completed.returncode == 5,
+                "CIPD integrity checker did not return healthy exit 5")
+        require(result_file.is_file() and not result_file.is_symlink(),
+                "CIPD integrity output is missing or not a regular file")
+        before = result_file.stat()
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+                "CIPD integrity output is not a single regular file")
+        require(before.st_mtime_ns >= started, "CIPD integrity output is stale")
+        try:
+            response = read_json(result_file, limit=MAX_INTEGRITY_JSON_BYTES)
+        except (OSError, ValueError, UnicodeError, RecursionError) as error:
+            raise BuildError("CIPD integrity output is not strict bounded JSON") from error
+        after = result_file.lstat()
+        require((before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode, before.st_nlink)
+                == (after.st_ino, after.st_size, after.st_mtime_ns, after.st_mode, after.st_nlink),
+                "CIPD integrity output changed while reading")
+        require(isinstance(response, dict) and set(response) <= {"result"},
+                "CIPD integrity output contains errors or unknown fields")
+        result = response.get("result")
+        require(result is None or (isinstance(result, dict) and not result),
+                "CIPD integrity check reports actions or an invalid result")
+
+
 def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: str) -> dict:
-    # The pinned client's installed command reads deployer.FindDeployed; its
-    # deployment-check uses CheckIntegrity + DryRun and never repairs files.
+    # The pinned client's installed command reads deployer.FindDeployed. The
+    # separate dry-run check uses the same copy override as pinned gclient.
     destination = workspace / name
     command([str(client), "installed", "-root", str(workspace),
              "-json-output", str(destination)], workspace)
@@ -311,7 +391,7 @@ def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: 
             diagnostic = json.dumps(differences, sort_keys=True)
         print("sdk-build: installed CIPD differences " + diagnostic, flush=True)
     require(installed == expected, "installed CIPD pins differ from resolved locked dependencies")
-    command([str(client), "deployment-check", "-root", str(workspace)], workspace)
+    verify_cipd_integrity(client, workspace, expected)
     return installed
 
 

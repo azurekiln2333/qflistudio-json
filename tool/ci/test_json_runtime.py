@@ -190,6 +190,12 @@ class SdkCipdInventoryTests(unittest.TestCase):
         patcher = mock.patch.object(sdk_builder, "command", return_value="")
         self.commands = patcher.start()
         self.addCleanup(patcher.stop)
+        integrity_patcher = mock.patch.object(sdk_builder, "verify_cipd_integrity")
+        self.integrity_check = integrity_patcher.start()
+        self.addCleanup(integrity_patcher.stop)
+        self.events = mock.Mock()
+        self.events.attach_mock(self.commands, "command")
+        self.events.attach_mock(self.integrity_check, "integrity")
 
     def inventories(self):
         resolved = {
@@ -203,6 +209,7 @@ class SdkCipdInventoryTests(unittest.TestCase):
         return resolved, installed
 
     def query_installed(self, resolved, installed):
+        self.events.reset_mock()
         response = {"result": {
             directory: [{"package": row["package"], "pin": {
                 "package": row["package"], "instance_id": row["instanceId"],
@@ -246,6 +253,7 @@ class SdkCipdInventoryTests(unittest.TestCase):
         self.assertEqual(self.commands.call_args_list, [mock.call(
             [str(self.client), "installed", "-root", str(self.workspace),
              "-json-output", str(self.workspace / "installed-before.json")], self.workspace)])
+        self.integrity_check.assert_not_called()
 
     def test_real_benchmark_keys_allow_one_terminal_slash_without_rewriting_evidence(self):
         for terminal_slash in (True, False):
@@ -260,10 +268,10 @@ class SdkCipdInventoryTests(unittest.TestCase):
                 self.commands.reset_mock()
                 self.assertEqual(self.query_installed(resolved, installed), installed)
                 self.assertEqual(json.dumps(resolved).encode("utf-8"), raw)
-                self.assertEqual(self.commands.call_args_list, [
-                    mock.call([str(self.client), "installed", "-root", str(self.workspace),
-                               "-json-output", str(self.workspace / "installed-before.json")], self.workspace),
-                    mock.call([str(self.client), "deployment-check", "-root", str(self.workspace)], self.workspace),
+                self.assertEqual(self.events.mock_calls, [
+                    mock.call.command([str(self.client), "installed", "-root", str(self.workspace),
+                                       "-json-output", str(self.workspace / "installed-before.json")], self.workspace),
+                    mock.call.integrity(self.client, self.workspace, installed),
                 ])
                 record, pins = self.consumer_record(resolved, installed)
                 original = json.dumps(record).encode("utf-8")
@@ -395,12 +403,11 @@ class SdkCipdInventoryTests(unittest.TestCase):
 
     def test_matching_pins_do_not_bypass_deployment_integrity_failure(self):
         resolved, installed = self.inventories()
-        failure = sdk_builder.subprocess.CalledProcessError(1, "deployment-check")
-        self.commands.side_effect = ["", failure]
-        with self.assertRaises(sdk_builder.subprocess.CalledProcessError):
+        self.integrity_check.side_effect = sdk_builder.BuildError("CIPD integrity check reports actions")
+        with self.assertRaisesRegex(sdk_builder.BuildError, "integrity check reports actions"):
             self.query_installed(resolved, installed)
-        self.assertEqual(self.commands.call_args,
-                         mock.call([str(self.client), "deployment-check", "-root", str(self.workspace)], self.workspace))
+        self.integrity_check.assert_called_once_with(self.client, self.workspace, installed)
+        self.assertEqual(len(self.commands.call_args_list), 1)
 
     def test_difference_diagnostic_counts_both_triple_sets_and_shows_only_first_16(self):
         resolved = {
@@ -460,6 +467,346 @@ class SdkCipdInventoryTests(unittest.TestCase):
         self.assertLessEqual(len(diagnostic["missing"]), 16)
         self.assertLessEqual(len(diagnostic["extra"]), 16)
         self.assert_only_installed_query()
+
+
+class SdkCipdIntegrityTests(unittest.TestCase):
+    """Exercise the real mode-aware checker; only the external process is fake."""
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="qfli-sdk-integrity-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name).resolve()
+        self.workspace = self.root / "checkout"
+        self.workspace.mkdir()
+        self.client = self.root / "depot_tools/.cipd_client"
+        self.expected = {
+            directory.removesuffix("/"): [{"package": package, "instanceId": instance}]
+            for directory, package, instance in reversed(SdkCipdInventoryTests.BENCHMARKS)
+        }
+        process_patcher = mock.patch.object(sdk_builder.subprocess, "run")
+        self.subprocess = process_patcher.start()
+        self.addCleanup(process_patcher.stop)
+        self.started = 1_700_000_000_000_000_000
+        clock = mock.patch.object(sdk_builder.time, "time_ns", return_value=self.started)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.output_directories = []
+
+    def checker_output(self, *, returncode=5, payload=b'{"result":null}', kind="regular"):
+        def finish(argv, **kwargs):
+            result_file = Path(argv[argv.index("-json-output") + 1])
+            self.output_directories.append(result_file.parent)
+            if kind == "directory":
+                result_file.mkdir()
+            elif kind == "symlink":
+                target = result_file.parent / "target.json"
+                target.write_bytes(payload)
+                result_file.symlink_to(target)
+            elif kind == "dangling-symlink":
+                result_file.symlink_to(result_file.parent / "missing.json")
+            elif kind == "hardlink":
+                target = result_file.parent / "target.json"
+                target.write_bytes(payload)
+                os.link(target, result_file)
+            elif kind != "missing":
+                result_file.write_bytes(payload)
+                stamp = self.started - 1 if kind == "stale" else self.started + 1_000_000_000
+                os.utime(result_file, ns=(stamp, stamp))
+            return sdk_builder.subprocess.CompletedProcess(argv, returncode)
+        self.subprocess.side_effect = finish
+        return finish
+
+    def check(self, expected=None):
+        with redirect_stdout(io.StringIO()):
+            sdk_builder.verify_cipd_integrity(
+                self.client, self.workspace, self.expected if expected is None else expected)
+
+    def assert_scratch_removed(self):
+        self.assertTrue(self.output_directories)
+        for directory in self.output_directories:
+            self.assertFalse(directory.exists())
+
+    def test_exact_argv_sorted_ensure_and_private_sibling_paths(self):
+        directory = SdkCipdInventoryTests.BENCHMARKS[0][0].removesuffix("/")
+        self.expected[directory].insert(0, {"package": "fixture/zz", "instanceId": "9" * 40})
+        original = copy.deepcopy(self.expected)
+        finish = self.checker_output()
+
+        def inspect(argv, **kwargs):
+            self.assertEqual(argv[0:4], [str(self.client), "puppet-check-updates", "-root", str(self.workspace)])
+            ensure_file = Path(argv[5])
+            result_file = Path(argv[7])
+            self.assertEqual(argv, [str(self.client), "puppet-check-updates", "-root", str(self.workspace),
+                                    "-ensure-file", str(ensure_file), "-json-output", str(result_file),
+                                    "-disable-network"])
+            self.assertEqual(kwargs, {"cwd": self.workspace, "check": False, "text": True,
+                                      "stdin": sdk_builder.subprocess.DEVNULL})
+            self.assertEqual(ensure_file.name, "packages.ensure")
+            self.assertEqual(result_file.name, "check.json")
+            self.assertEqual(ensure_file.parent, result_file.parent)
+            self.assertEqual(ensure_file.parent.parent, self.workspace.parent)
+            self.assertTrue(ensure_file.parent.name.startswith("json-cipd-integrity-"))
+            if os.name == "posix":
+                self.assertEqual(sdk_builder.stat.S_IMODE(ensure_file.parent.stat().st_mode) & 0o077, 0)
+            self.assertFalse(ensure_file.parent.is_relative_to(self.workspace))
+            self.assertFalse(ensure_file.parent.is_relative_to(SOURCE))
+            self.assertFalse(result_file.exists())
+            self.assertFalse(result_file.is_symlink())
+            lines = ["$ParanoidMode CheckIntegrity", "$OverrideInstallMode copy", ""]
+            for subdir, rows in sorted(self.expected.items()):
+                lines.append("@Subdir " + subdir)
+                lines.extend(f'{row["package"]} {row["instanceId"]}'
+                             for row in sorted(rows, key=lambda row: row["package"]))
+                lines.append("")
+            self.assertEqual(ensure_file.read_bytes(), "\n".join(lines).encode("ascii"))
+            return finish(argv, **kwargs)
+
+        self.subprocess.side_effect = inspect
+        self.check()
+        self.subprocess.assert_called_once()
+        self.assertEqual(self.expected, original)
+        self.assert_scratch_removed()
+        self.assertEqual(list(self.workspace.iterdir()), [])
+
+    def test_healthy_exit_5_requires_fresh_empty_strict_json(self):
+        base = b'{"result":null}'
+        at_limit = base + b' ' * (sdk_builder.MAX_INTEGRITY_JSON_BYTES - len(base))
+        for payload in (b'{}', base, b'{"result":{}}', at_limit):
+            with self.subTest(payload=payload):
+                self.checker_output(payload=payload)
+                self.check()
+        self.assert_scratch_removed()
+
+    def test_exit_zero_actions_fatal_and_other_codes_never_pass(self):
+        actions = b'{"result":{"sdk/buildtools/sysroot/linux":{"to_repair":[{"pin":{},"repair_plan":{"to_relink":["usr/lib/x86_64-linux-gnu/libGL.so"]}}]}}}'
+        for returncode, payload in (
+            (0, b'{"result":null}'), (0, actions), (0, b'{"error":"fatal"}'),
+            (1, b'{}'), (2, b'{}'), (4, b'{}'), (6, b'{}'), (-9, b'{}'),
+            (True, b'{}'), (5.0, b'{}'), ("5", b'{}'),
+        ):
+            with self.subTest(returncode=returncode, payload=payload):
+                self.checker_output(returncode=returncode, payload=payload)
+                with self.assertRaisesRegex(sdk_builder.BuildError, "healthy exit 5"):
+                    self.check()
+        self.assert_scratch_removed()
+
+    def test_exit_5_cannot_mask_missing_output_or_stale_timestamp(self):
+        for kind, diagnostic in (("missing", "output is missing"), ("stale", "output is stale")):
+            with self.subTest(kind=kind):
+                self.checker_output(kind=kind)
+                with self.assertRaisesRegex(sdk_builder.BuildError, diagnostic):
+                    self.check()
+        self.assert_scratch_removed()
+
+    def test_preexisting_regular_or_dangling_output_rejected_before_process(self):
+        for kind in ("regular", "dangling-symlink"):
+            with self.subTest(kind=kind):
+                scratch = self.root / ("preexisting-" + kind)
+                scratch.mkdir()
+                result_file = scratch / "check.json"
+                if kind == "regular":
+                    result_file.write_text('{"result":null}', encoding="ascii")
+                else:
+                    result_file.symlink_to(scratch / "missing.json")
+                context = mock.MagicMock()
+                context.__enter__.return_value = str(scratch)
+                self.subprocess.reset_mock()
+                with mock.patch.object(sdk_builder.tempfile, "TemporaryDirectory", return_value=context):
+                    with self.assertRaisesRegex(sdk_builder.BuildError, "output already exists"):
+                        self.check()
+                self.subprocess.assert_not_called()
+                self.assertFalse((scratch / "packages.ensure").exists())
+
+    def test_symlink_nonregular_and_multiple_link_outputs_are_rejected(self):
+        for kind in ("symlink", "dangling-symlink", "directory", "hardlink"):
+            with self.subTest(kind=kind):
+                self.checker_output(kind=kind)
+                with self.assertRaisesRegex(sdk_builder.BuildError, "regular file"):
+                    self.check()
+        self.assert_scratch_removed()
+
+    def test_malformed_duplicate_and_nonstandard_json_are_rejected(self):
+        for payload in (
+            b'not-json', b'{', b'{"result":null}{}', b'{"result":null,"result":null}',
+            b'\xef\xbb\xbf{}', b'\xff', b'{"result":NaN}', b'{"result":Infinity}',
+            b'{"result":-Infinity}',
+        ):
+            with self.subTest(payload=payload):
+                self.checker_output(payload=payload)
+                with self.assertRaises(sdk_builder.BuildError):
+                    self.check()
+        self.assert_scratch_removed()
+
+    def test_unknown_error_or_nonempty_result_json_is_rejected_even_with_exit_5(self):
+        for payload in (
+            b'null', b'[]', b'false', b'{"error":"fatal"}', b'{"error":""}',
+            b'{"error_code":"STALE"}', b'{"error_details":{}}', b'{"unknown":null}',
+            b'{"result":false}', b'{"result":0}', b'{"result":[]}', b'{"result":""}',
+            b'{"result":{"sdk/third_party/openjdk":{"to_repair":[{"reinstall_reason":"symlink-mode"}]}}}',
+            b'{"result":{"sdk/buildtools/sysroot/linux":{"to_repair":[{"to_relink":["libGL.so"]}]}}}',
+            b'{"result":{"sdk/empty":{}}}',
+        ):
+            with self.subTest(payload=payload):
+                self.checker_output(payload=payload)
+                with self.assertRaises(sdk_builder.BuildError):
+                    self.check()
+        self.assert_scratch_removed()
+
+    def test_json_size_bound_is_enforced_on_real_read(self):
+        self.checker_output(payload=b'{"result":null}' + b' ' * sdk_builder.MAX_INTEGRITY_JSON_BYTES)
+        with self.assertRaisesRegex(sdk_builder.BuildError, "strict bounded JSON"):
+            self.check()
+        self.assert_scratch_removed()
+
+    def test_output_mutation_during_read_is_rejected(self):
+        self.checker_output()
+        original_read = sdk_builder.read_json
+
+        def replace_after_read(path, *, limit):
+            self.assertEqual(limit, sdk_builder.MAX_INTEGRITY_JSON_BYTES)
+            result = original_read(path, limit=limit)
+            path.write_bytes(b'{"result":{}} ')
+            return result
+
+        with mock.patch.object(sdk_builder, "read_json", side_effect=replace_after_read):
+            with self.assertRaisesRegex(sdk_builder.BuildError, "changed while reading"):
+                self.check()
+        self.assert_scratch_removed()
+
+    def test_scratch_cannot_be_under_source_or_sdk_checkout(self):
+        original_resolve = Path.resolve
+
+        def resolve(path, *args, **kwargs):
+            return SOURCE / "sdk" if path == self.workspace else original_resolve(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=resolve):
+            with self.assertRaisesRegex(sdk_builder.BuildError, "outside the source checkout"):
+                self.check()
+        self.subprocess.assert_not_called()
+        for scratch in (self.workspace, SOURCE):
+            with self.subTest(scratch=scratch):
+                context = mock.MagicMock()
+                context.__enter__.return_value = str(scratch)
+                with mock.patch.object(sdk_builder.tempfile, "TemporaryDirectory", return_value=context):
+                    with self.assertRaisesRegex(sdk_builder.BuildError, "overlaps source or SDK checkout"):
+                        self.check()
+                self.subprocess.assert_not_called()
+
+    def test_unsafe_mutable_duplicate_or_empty_ensure_entries_never_reach_process(self):
+        cases = [{}, {None: [{"package": "fixture/pkg", "instanceId": "1" * 40}]}]
+        for directory in (*SdkCipdInventoryTests.INVALID_DIRECTORIES, "sdk/test/"):
+            cases.append({directory: [{"package": "fixture/pkg", "instanceId": "1" * 40}]})
+        for rows in (
+            [], [{"package": "fixture/pkg", "instanceId": "latest"}],
+            [{"package": "fixture/pkg\n@Subdir sdk/evil", "instanceId": "1" * 40}],
+            [{"package": "fixture/../pkg", "instanceId": "1" * 40}],
+            [{"package": "fixture/pkg", "instanceId": "1" * 40, "extra": True}],
+            [{"package": "fixture/pkg", "instanceId": "1" * 40}] * 2,
+            [{"package": "fixture/pkg", "instanceId": "1" * 40},
+             {"package": "fixture/pkg", "instanceId": "2" * 40}],
+        ):
+            cases.append({"sdk/test": rows})
+        for expected in cases:
+            with self.subTest(expected=expected):
+                with self.assertRaises(sdk_builder.BuildError):
+                    self.check(expected)
+                self.subprocess.assert_not_called()
+
+    def test_real_checker_runs_after_exact_inventory_and_rejects_actions(self):
+        resolved = {
+            directory + ":" + package: {"url": SdkCipdInventoryTests.PREFIX + package, "rev": instance}
+            for directory, package, instance in SdkCipdInventoryTests.BENCHMARKS
+        }
+        installed = {directory: [{"package": row["package"], "pin": {
+            "package": row["package"], "instance_id": row["instanceId"],
+        }} for row in rows] for directory, rows in self.expected.items()}
+        original_read = sdk_builder.read_json
+        events = []
+
+        def read(path, *args, **kwargs):
+            if path.name == "installed-before.json":
+                events.append("installed")
+                return {"result": installed}
+            return original_read(path, *args, **kwargs)
+
+        finish = self.checker_output(returncode=0, payload=b'{"result":{"sdk/test":{"to_repair":[{}]}}}')
+
+        def process(argv, **kwargs):
+            self.assertEqual(events, ["installed"])
+            events.append("integrity")
+            return finish(argv, **kwargs)
+
+        self.subprocess.side_effect = process
+        with mock.patch.object(sdk_builder, "command") as command, \
+                mock.patch.object(sdk_builder, "read_json", side_effect=read):
+            with self.assertRaisesRegex(sdk_builder.BuildError, "healthy exit 5"), redirect_stdout(io.StringIO()):
+                sdk_builder.installed_dependencies(self.client, self.workspace, resolved, "installed-before.json")
+            self.assertEqual(command.call_args_list, [mock.call(
+                [str(self.client), "installed", "-root", str(self.workspace), "-json-output",
+                 str(self.workspace / "installed-before.json")], self.workspace)])
+        self.assertEqual(events, ["installed", "integrity"])
+        self.assert_scratch_removed()
+
+    def test_container_never_runs_hooks_until_real_mode_aware_check_passes(self):
+        resolved = {
+            directory + ":" + package: {"url": SdkCipdInventoryTests.PREFIX + package, "rev": instance}
+            for directory, package, instance in SdkCipdInventoryTests.BENCHMARKS
+        }
+        installed = {directory: [{"package": row["package"], "pin": {
+            "package": row["package"], "instance_id": row["instanceId"],
+        }} for row in rows] for directory, rows in self.expected.items()}
+        original_read = sdk_builder.read_json
+        for returncode in (5, 0):
+            with self.subTest(returncode=returncode):
+                container_root = self.root / f"container-{returncode}"
+                container_root.mkdir()
+                args = sdk_builder.argparse.Namespace(
+                    work_dir=container_root, output_dir=self.root / "output", abi="arm64-v8a")
+                events = []
+                finish = self.checker_output(returncode=returncode)
+
+                def command(argv, cwd, *, capture=False):
+                    if argv == ["git", "rev-parse", "HEAD:DEPS"]:
+                        return sdk_builder.SDK_DEPS_BLOB
+                    if "sync" in argv:
+                        events.append("sync")
+                    elif "installed" in argv:
+                        events.append("installed")
+                    elif "runhooks" in argv:
+                        events.append("hooks")
+                        raise RuntimeError("stop-at-hooks")
+                    else:
+                        self.fail(f"unexpected command: {argv}")
+                    return ""
+
+                def read(path, *args, **kwargs):
+                    if path.name == "installed-before.json":
+                        return {"result": installed}
+                    return original_read(path, *args, **kwargs)
+
+                def process(argv, **kwargs):
+                    self.assertEqual(events, ["sync", "installed"])
+                    events.append("integrity")
+                    return finish(argv, **kwargs)
+
+                self.subprocess.side_effect = process
+                lock = {"depotTools": {"revision": "1" * 40, "cipdClientVersion": "2" * 40}}
+                with mock.patch.dict(os.environ, {"QFLI_SOURCE_BUILD_CONTAINER": "1"}), \
+                        mock.patch.object(sdk_builder, "checkout"), \
+                        mock.patch.object(sdk_builder, "host_tool_facts", return_value={}), \
+                        mock.patch.object(sdk_builder, "bootstrap_client"), \
+                        mock.patch.object(sdk_builder, "resolved_dependencies", return_value=resolved), \
+                        mock.patch.object(sdk_builder, "verify_declared_git_dependencies"), \
+                        mock.patch.object(sdk_builder, "read_json", side_effect=read), \
+                        mock.patch.object(sdk_builder, "command", side_effect=command), \
+                        redirect_stdout(io.StringIO()):
+                    error = RuntimeError if returncode == 5 else sdk_builder.BuildError
+                    diagnostic = "stop-at-hooks" if returncode == 5 else "healthy exit 5"
+                    with self.assertRaisesRegex(error, diagnostic):
+                        sdk_builder.inside_container(args, lock, {})
+                self.assertEqual(events, ["sync", "installed", "integrity", "hooks"]
+                                 if returncode == 5 else ["sync", "installed", "integrity"])
+        self.assert_scratch_removed()
 
 
 class RuntimePreparationTests(unittest.TestCase):
