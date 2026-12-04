@@ -1,4 +1,18 @@
+import com.android.build.api.artifact.SingleArtifact
+import com.android.build.api.variant.BuiltArtifactsLoader
 import java.io.File
+import java.util.zip.ZipFile
+import org.gradle.api.DefaultTask
+import org.gradle.api.file.DirectoryProperty
+import org.gradle.api.file.RegularFileProperty
+import org.gradle.api.provider.Property
+import org.gradle.api.tasks.InputDirectory
+import org.gradle.api.tasks.Internal
+import org.gradle.api.tasks.OutputFile
+import org.gradle.api.tasks.PathSensitive
+import org.gradle.api.tasks.PathSensitivity
+import org.gradle.api.tasks.TaskAction
+import org.gradle.work.DisableCachingByDefault
 
 // Standalone extension module. No Flutter, no plugin, no shell-out, no network.
 //
@@ -119,6 +133,9 @@ android {
     namespace = "com.azurekiln.qfli.json.toolchain"
     compileSdk = 36
     buildToolsVersion = "36.0.0"
+    // This native/data container has no Kotlin runtime or generated Java code.
+    enableKotlin = false
+    buildFeatures.buildConfig = false
 
     // No Java, Kotlin, resources, JNI or CMake. The PIE driver is built by the
     // hosted workflow from toolchain/android-runtime and staged under jniLibs.
@@ -203,12 +220,64 @@ android {
     }
 }
 
+// Consume AGP's declared APK artifact and metadata. Its provider carries the
+// packaging dependency; no filename guess or assemble-task finalizer is needed.
 androidComponents {
-    onVariants { variant ->
-        // One universal APK per run: assert the frozen artifact name instead of
-        // letting the caller guess it from Gradle defaults.
-        val output = variant.outputs.single()
-        output.outputFileName.set("qfli-toolchain-json-$toolchainVersion-android-arm64-x64.apk")
+    onVariants(selector().withBuildType("release")) { variant ->
+        tasks.register<ExportToolchainApk>("exportToolchainRelease") {
+            group = "distribution"
+            description = "Export the complete native/data APK under its frozen name."
+            apkDirectory.set(variant.artifacts.get(SingleArtifact.APK))
+            builtArtifactsLoader.set(variant.artifacts.getBuiltArtifactsLoader())
+            outputFile.set(layout.buildDirectory.file(
+                "outputs/qfli-toolchain/release/" +
+                    "qfli-toolchain-json-$toolchainVersion-android-arm64-x64.apk",
+            ))
+        }
+    }
+}
+
+@DisableCachingByDefault(because = "Exports the current AGP APK without changing its bytes")
+abstract class ExportToolchainApk : DefaultTask() {
+    @get:InputDirectory
+    @get:PathSensitive(PathSensitivity.RELATIVE)
+    abstract val apkDirectory: DirectoryProperty
+
+    @get:Internal
+    abstract val builtArtifactsLoader: Property<BuiltArtifactsLoader>
+
+    @get:OutputFile
+    abstract val outputFile: RegularFileProperty
+
+    @TaskAction
+    fun export() {
+        val artifacts = builtArtifactsLoader.get().load(apkDirectory.get())
+            ?: error("AGP APK metadata is missing")
+        val artifact = artifacts.elements.single()
+        require(artifact.filters.isEmpty()) { "the toolchain APK must be universal" }
+        val input = File(artifact.outputFile)
+        require(input.isFile) { "the APK declared by AGP does not exist" }
+        // Fail on an unexpected managed payload instead of rewriting a signed
+        // archive. The hosted package inspector also reads the final APK.
+        ZipFile(input).use { archive ->
+            val entries = archive.entries()
+            while (entries.hasMoreElements()) {
+                val name = entries.nextElement().name
+                require(!Regex("classes[0-9]*\\.dex").matches(name)) {
+                    "the toolchain APK must not contain Dex code"
+                }
+                require(!name.startsWith("kotlin/") &&
+                    !name.endsWith(".kotlin_builtins") &&
+                    !name.endsWith(".kotlin_module") &&
+                    !name.endsWith(".class")
+                ) { "the toolchain APK must not contain Java/Kotlin payloads" }
+            }
+        }
+        val output = outputFile.get().asFile
+        require(output.parentFile.isDirectory || output.parentFile.mkdirs()) {
+            "the toolchain export directory cannot be created"
+        }
+        input.copyTo(output, overwrite = true)
     }
 }
 

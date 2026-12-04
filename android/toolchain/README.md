@@ -86,7 +86,7 @@ the sole authority.
 
 ## Output
 
-`extension/build/outputs/apk/release/qfli-toolchain-json-<version>-android-arm64-x64.apk`
+`extension/build/outputs/qfli-toolchain/release/qfli-toolchain-json-<version>-android-arm64-x64.apk`
 
 The producer stages it as
 `packages/qfli-toolchain-json-<version>-android-arm64-x64.apk`. The exact
@@ -104,7 +104,7 @@ gradle --project-dir android/toolchain \
   -PruntimeRoot="$RUNNER_TEMP/qfli-json-runtime" \
   -PjsonToolchainVersion="$QFLI_TOOLCHAIN_VERSION" \
   -PjsonToolchainVersionCode="$QFLI_TOOLCHAIN_VERSION_CODE" \
-  :extension:assembleRelease
+  :extension:exportToolchainRelease
 ```
 
 No `local.properties` is required and none is read. `gradle.properties` disables

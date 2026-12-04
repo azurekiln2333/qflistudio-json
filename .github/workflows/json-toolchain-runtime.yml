@@ -362,7 +362,7 @@ jobs:
             -PruntimeRoot="$RUNNER_TEMP/json-runtime" \
             -PjsonToolchainVersion="$QFLI_TOOLCHAIN_VERSION" \
             -PjsonToolchainVersionCode=1 \
-            :extension:assembleRelease
+            :extension:exportToolchainRelease
       - name: Build product APK with the same staged runtime
         shell: bash
         env:
@@ -379,7 +379,7 @@ jobs:
           set -euo pipefail
           # Builds must not mutate or replace their common staged input.
           (cd "$RUNNER_TEMP/json-runtime" && sha256sum --check SHA256SUMS)
-          extension="android/toolchain/extension/build/outputs/apk/release/qfli-toolchain-json-${QFLI_TOOLCHAIN_VERSION}-android-arm64-x64.apk"
+          extension="android/toolchain/extension/build/outputs/qfli-toolchain/release/qfli-toolchain-json-${QFLI_TOOLCHAIN_VERSION}-android-arm64-x64.apk"
           product="build/app/outputs/flutter-apk/app-release.apk"
           test -f "$extension" && test -f "$product"
           python tool/ci/run_logged.py package-evidence -- \
