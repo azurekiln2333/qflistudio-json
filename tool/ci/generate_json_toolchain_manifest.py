@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Generate the JSON extension's canonical capability document and installed manifest.
+"""Package Core's canonical capability output and generate the installed manifest.
 
-The generator is the single writer for the two packaged documents:
+The generator writes the two packaged documents:
 
 * ``assets/qfli-toolchain/capabilities.json`` -- the complete schema-1
   dual-platform capability document.
 * ``assets/qfli-toolchain/manifest.json`` -- the installed manifest that embeds
   that same capability document.
 
-Both are produced from the versioned ``toolchain/capabilities.json`` declaration
-and one explicit input: the staged runtime inventory written by
-``tool/ci/prepare_json_runtime.py``. Nothing is inferred from a language name,
-a file suffix, a host tool or a previous run.
+The accepted Core producer supplies the exact capability bytes and their
+64-byte lowercase SHA-256 file, both without a trailing LF. Python independently
+checks their canonical form, digest and agreement with the versioned
+``toolchain/capabilities.json`` declaration. It copies the Core bytes unchanged
+and embeds the same document in the installed manifest. Missing or invalid Core
+outputs never fall back to Python capability production.
+
+The staged runtime inventory comes from ``tool/ci/prepare_json_runtime.py``.
+Nothing is inferred from a language name, file suffix, host tool or previous run.
 
 Two exit states are deliberate and separate:
 
@@ -31,6 +36,8 @@ Typical hosted use::
     python tool/ci/generate_json_toolchain_manifest.py \
         --runtime-inventory "$RUNNER_TEMP/json-runtime/runtime-inventory.json" \
         --runtime-root "$RUNNER_TEMP/json-runtime" \
+        --core-capabilities "$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.json" \
+        --core-capabilities-sha256 "$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.sha256" \
         --version 1.0.0 --assets-version 1.0.0 --revision 1 \
         --output "$RUNNER_TEMP/json-runtime/assets/qfli-toolchain" \
         --report "$RUNNER_TEMP/json-toolchain-manifest-report.json"
@@ -45,6 +52,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -78,10 +86,25 @@ SDK_ROOT = "assets/qfli-toolchain/data/{abi}/dart-sdk/"
 # Use the inspector's frozen host ceilings without duplicating their values.
 HOST_LIMITS = {name: high for name, (_low, high) in inspector.LIMIT_BOUNDS.items()}
 
+def read_bounded_regular_bytes(path: Path, what: str, limit: int) -> bytes:
+    """Read a bounded regular input, without accepting a symbolic-link leaf."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError as error:
+        raise inspector.Rejected(f"the {what} is missing") from error
+    inspector.require(stat.S_ISREG(info.st_mode), f"the {what} is not a regular file")
+    inspector.require(info.st_size <= limit, f"the {what} exceeds its byte limit")
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    inspector.require(len(raw) <= limit, f"the {what} exceeds its byte limit")
+    return raw
+
+
 def load_capabilities() -> dict:
-    """Load the sole versioned capability source and validate its schema."""
-    inspector.require(CAPABILITIES_SOURCE.is_file(), "the versioned capability source is missing")
-    raw = CAPABILITIES_SOURCE.read_bytes()
+    """Independently validate the sole versioned capability declaration."""
+    raw = read_bounded_regular_bytes(
+        CAPABILITIES_SOURCE, "versioned capability source", inspector.CANONICAL_LIMIT,
+    )
     document = inspector.parse_strict_json(
         raw,
         inspector.CANONICAL_LIMIT,
@@ -111,6 +134,40 @@ def build_capabilities(revision: int | None = None) -> dict:
 
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def load_core_capabilities(
+    capabilities_path: Path,
+    digest_path: Path,
+    revision: int,
+) -> tuple[dict, bytes, str]:
+    """Check Core's actual outputs, preserving their bytes as package authority."""
+    expected = build_capabilities(revision)
+    raw = read_bounded_regular_bytes(
+        capabilities_path, "Core capability output", inspector.CANONICAL_LIMIT,
+    )
+    digest_bytes = read_bounded_regular_bytes(digest_path, "Core capability digest", 64)
+    inspector.require(
+        re.fullmatch(rb"[0-9a-f]{64}", digest_bytes) is not None,
+        "the Core capability digest must be exactly 64 lowercase hexadecimal bytes without LF",
+    )
+    digest = digest_bytes.decode("ascii")
+    inspector.require(
+        sha256_bytes(raw) == digest,
+        "the Core capability digest differs from its bytes",
+    )
+    document = inspector.validate_capabilities(inspector.parse_strict_json(
+        raw, inspector.CANONICAL_LIMIT, "Core capability output",
+    ))
+    inspector.require(
+        inspector.canonical_json(document) == raw,
+        "the Core capability output is not canonical JSON without LF",
+    )
+    inspector.require(
+        document == expected,
+        "the Core capability output differs from the versioned capability source",
+    )
+    return document, raw, digest
 
 
 def sha256_file(path: Path) -> str:
@@ -424,6 +481,9 @@ def generate(
     revision: int,
     output: Path,
     receipt_path: Path | None,
+    *,
+    core_capabilities: Path,
+    core_capabilities_sha256: Path,
 ) -> dict:
     inspector.require(
         re.fullmatch(r"[0-9][A-Za-z0-9._-]{0,63}", version) is not None,
@@ -439,7 +499,9 @@ def generate(
     inspector.require(inventory.get("applicationId") == APPLICATION_ID, "the runtime inventory names a different application id")
     driver = inventory.get("driver")
     inspector.require(isinstance(driver, dict) and driver.get("file") == DRIVER_FILE, "the runtime inventory names a different driver")
-    capabilities = build_capabilities(revision)
+    capabilities, capability_bytes, capability_digest = load_core_capabilities(
+        core_capabilities, core_capabilities_sha256, revision,
+    )
     android_actions = capabilities["platforms"]["android"]["actions"]
     action_names = [row["action"] for row in android_actions]
     inspector.require(
@@ -455,7 +517,6 @@ def generate(
     manifest = build_manifest(capabilities, native, assets, version, assets_version)
     mark = qualification(receipt_path, inventory)
 
-    capability_bytes = canonical(capabilities)
     manifest_bytes = canonical(manifest)
     inspector.require(
         canonical(manifest["capabilities"]) == capability_bytes,
@@ -475,7 +536,7 @@ def generate(
         "status": "manifest-written" if output is not None else "manifest-validated",
         **mark,
         "capabilities": {
-            "sha256": sha256_bytes(capability_bytes),
+            "sha256": capability_digest,
             "bytes": len(capability_bytes),
             "revision": capabilities["revision"],
             "androidActions": [item["action"] for item in capabilities["platforms"]["android"]["actions"]],
@@ -521,6 +582,14 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--runtime-inventory", required=True, type=Path)
     parser.add_argument("--runtime-root", required=True, type=Path)
+    parser.add_argument(
+        "--core-capabilities", required=True, type=Path,
+        help="exact canonical capability bytes emitted by the accepted Core producer",
+    )
+    parser.add_argument(
+        "--core-capabilities-sha256", required=True, type=Path,
+        help="Core's exact 64-byte lowercase hexadecimal digest file without LF",
+    )
     parser.add_argument("--version", required=True)
     parser.add_argument("--assets-version", required=True)
     parser.add_argument(
@@ -550,6 +619,8 @@ def main(argv: list[str] | None = None) -> int:
             args.revision,
             args.output,
             args.staging_receipt,
+            core_capabilities=args.core_capabilities,
+            core_capabilities_sha256=args.core_capabilities_sha256,
         )
     except inspector.Rejected as error:
         print(f"manifest-blocked: {error}", file=sys.stderr)

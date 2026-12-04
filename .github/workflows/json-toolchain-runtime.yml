@@ -122,11 +122,45 @@ jobs:
   manifest-tests:
     name: Manifest, capability and canonical-vector regressions
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: qflistudio
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: qflistudio
           persist-credentials: false
+      - uses: ./qflistudio/.github/actions/app-setup
+        with:
+          flutter-version: 3.50.0
+          flutter-commit: ab2912035e160d9cad6306df307576da6128ebdb
+          core-ref: 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
+      - name: Produce and check canonical capabilities with accepted Core
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$QFLI_CORE_COMMIT" = 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
+          export QFLI_CAPABILITIES_DART="$QFLI_FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+          export QFLI_CAPABILITIES_CORE_ROOT="$GITHUB_WORKSPACE/qflistudio-core"
+          export QFLI_CAPABILITIES_PACKAGE_CONFIG="$GITHUB_WORKSPACE/qflistudio/.dart_tool/package_config.json"
+          test -x "$QFLI_CAPABILITIES_DART"
+          test -f "$QFLI_CAPABILITIES_PACKAGE_CONFIG"
+          echo "QFLI_CAPABILITIES_DART=$QFLI_CAPABILITIES_DART" >> "$GITHUB_ENV"
+          echo "QFLI_CAPABILITIES_CORE_ROOT=$QFLI_CAPABILITIES_CORE_ROOT" >> "$GITHUB_ENV"
+          echo "QFLI_CAPABILITIES_PACKAGE_CONFIG=$QFLI_CAPABILITIES_PACKAGE_CONFIG" >> "$GITHUB_ENV"
+          output="$RUNNER_TEMP/json-core-capabilities"
+          mkdir -p "$output"
+          cd "$QFLI_CAPABILITIES_CORE_ROOT"
+          args=(
+            "--packages=$QFLI_CAPABILITIES_PACKAGE_CONFIG"
+            "$QFLI_CAPABILITIES_CORE_ROOT/tool/interop/canonicalize_capabilities.dart"
+            --input "$GITHUB_WORKSPACE/qflistudio/toolchain/capabilities.json"
+            --output "$output/capabilities.json"
+            --digest-output "$output/capabilities.sha256"
+          )
+          "$QFLI_CAPABILITIES_DART" "${args[@]}"
+          "$QFLI_CAPABILITIES_DART" "${args[@]}" --check
       - name: Reject Python syntax errors in the generator and the gate
         shell: bash
         run: |
@@ -146,8 +180,8 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          python "$GITHUB_WORKSPACE/tool/ci/run_logged.py" manifest-tests -- \
-            python -m unittest discover -v -s "$GITHUB_WORKSPACE/tool/ci" -p 'test_json_toolchain_manifest.py'
+          python "$GITHUB_WORKSPACE/qflistudio/tool/ci/run_logged.py" manifest-tests -- \
+            python -m unittest discover -v -s "$GITHUB_WORKSPACE/qflistudio/tool/ci" -p 'test_json_toolchain_manifest.py'
       - name: Run the APK payload comparator regressions
         shell: bash
         env:
@@ -155,8 +189,17 @@ jobs:
         working-directory: ${{ runner.temp }}
         run: |
           set -euo pipefail
-          python "$GITHUB_WORKSPACE/tool/ci/run_logged.py" payload-comparator-tests -- \
-            python -m unittest discover -v -s "$GITHUB_WORKSPACE/tool/ci" -p 'test_json_toolchain_payloads.py'
+          python "$GITHUB_WORKSPACE/qflistudio/tool/ci/run_logged.py" payload-comparator-tests -- \
+            python -m unittest discover -v -s "$GITHUB_WORKSPACE/qflistudio/tool/ci" -p 'test_json_toolchain_payloads.py'
+      - name: Accepted Core capability bytes (14 days; source claim only)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: json-core-capabilities-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/json-core-capabilities/capabilities.json
+            ${{ runner.temp }}/json-core-capabilities/capabilities.sha256
+          retention-days: 14
+          if-no-files-found: error
 
   stage-runtime:
     name: Stage locked runtime and worker for both ABIs
@@ -228,6 +271,11 @@ jobs:
             --output-dir "$RUNNER_TEMP/json-runtime" \
             --stage-dir "$RUNNER_TEMP/json-runtime-stage" \
             --driver-root "$RUNNER_TEMP/json-driver-root"
+      - name: Import this run's accepted Core capability pair outside APK assets
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: json-core-capabilities-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/json-runtime/core-capabilities
       - name: Record run-bound staging evidence
         shell: bash
         run: |
@@ -248,6 +296,8 @@ jobs:
           python tool/ci/run_logged.py manifest-generate -- python tool/ci/generate_json_toolchain_manifest.py \
             --runtime-inventory "$RUNNER_TEMP/json-runtime/runtime-inventory.json" \
             --runtime-root "$RUNNER_TEMP/json-runtime" \
+            --core-capabilities "$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.json" \
+            --core-capabilities-sha256 "$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.sha256" \
             --version "${QFLI_TOOLCHAIN_VERSION}" \
             --assets-version "${QFLI_TOOLCHAIN_VERSION}" \
             --revision "${QFLI_TOOLCHAIN_REVISION}" \
@@ -342,6 +392,21 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/json-runtime"
           sha256sum --check SHA256SUMS
+      - name: Check staged capability bytes with accepted Core before package builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$QFLI_CORE_COMMIT" = 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
+          packages="$PWD/.dart_tool/package_config.json"
+          input="$PWD/toolchain/capabilities.json"
+          core="$GITHUB_WORKSPACE/qflistudio-core"
+          output="$RUNNER_TEMP/json-runtime/assets/qfli-toolchain/capabilities.json"
+          digest="$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.sha256"
+          cmp "$RUNNER_TEMP/json-runtime/core-capabilities/capabilities.json" "$output"
+          cd "$core"
+          "$QFLI_FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart" \
+            --packages="$packages" "$core/tool/interop/canonicalize_capabilities.dart" \
+            --input "$input" --output "$output" --digest-output "$digest" --check
       - name: Prepare exact-pin product Android native inputs
         shell: bash
         env:

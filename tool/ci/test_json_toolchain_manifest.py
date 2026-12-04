@@ -1,11 +1,15 @@
 """Cloud-only regressions for the JSON generator and real package inspector.
 
 Synthetic staged roots, ZIP32 containers and binary manifests exercise the
-production readers without mocking them. ``zipfile`` only writes fixtures.
+production readers without mocking them. Capability fixtures are captured
+lazily from the real accepted Core CLI with the app's resolved package config;
+negative cases mutate those captured outputs. ``zipfile`` only writes fixtures.
 Synthetic packages prove parser/gate behavior, not execution or signing.
 """
 from __future__ import annotations
 
+from contextlib import redirect_stderr
+from functools import lru_cache
 import hashlib
 import io
 import json
@@ -13,9 +17,11 @@ import os
 from pathlib import Path
 import stat
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import unquote, urljoin, urlparse
 import warnings
 import zipfile
 import zlib
@@ -32,6 +38,7 @@ import package_json_toolchain as inspector  # noqa: E402
 
 SOURCE = Path(__file__).resolve().parents[2]
 VECTORS_BLOB = "e08296014837f5095f462db3e62af126d8a6bb85"
+ACCEPTED_CORE = "97cad7ed134f6f9f3f1dae00a1a4a51586b4a524"
 WORKER_ROWS = (
     "worker/toolchain/json_worker.dart",
     "worker/lib/json/json_toolchain_adapter.dart",
@@ -41,6 +48,88 @@ WORKER_ROWS = (
 
 def sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+@lru_cache(maxsize=1)
+def core_producer_configuration():
+    """Resolve hosted inputs only when a test requests the real Core producer."""
+    if os.environ.get("RUNNER_ENVIRONMENT") != "github-hosted":
+        raise RuntimeError("Core capability fixtures require a GitHub-hosted runner")
+    if os.environ.get("QFLI_CORE_COMMIT") != ACCEPTED_CORE:
+        raise RuntimeError("Core capability fixtures require the accepted QFLI_CORE_COMMIT")
+    core = Path(os.environ.get("QFLI_CAPABILITIES_CORE_ROOT", str(SOURCE.parent / "qflistudio-core")))
+    config = Path(os.environ.get(
+        "QFLI_CAPABILITIES_PACKAGE_CONFIG", str(SOURCE / ".dart_tool/package_config.json"),
+    ))
+    dart_value = os.environ.get("QFLI_CAPABILITIES_DART")
+    if dart_value is None:
+        flutter = os.environ.get("QFLI_FLUTTER_ROOT")
+        if not flutter:
+            raise RuntimeError("Core capability fixtures require a prepared pinned Dart SDK")
+        dart_value = str(Path(flutter) / "bin/cache/dart-sdk/bin/dart")
+    dart = Path(dart_value)
+    if not all(path.is_absolute() for path in (core, config, dart)):
+        raise RuntimeError("Core capability fixture paths must be absolute")
+    core, config, dart = (path.resolve(strict=True) for path in (core, config, dart))
+    if not core.is_dir() or not config.is_file() or not dart.is_file():
+        raise RuntimeError("Core capability fixture setup is incomplete")
+    script = core / "tool/interop/canonicalize_capabilities.dart"
+    if not script.is_file():
+        raise RuntimeError("the accepted Core capability producer is missing")
+    packages = json.loads(config.read_text(encoding="utf-8"))["packages"]
+    matches = [row for row in packages if row.get("name") == "qfli_studio_core"]
+    if len(matches) != 1:
+        raise RuntimeError("the app package config must resolve exactly one qfli_studio_core")
+    uri = urlparse(urljoin(config.as_uri(), matches[0]["rootUri"]))
+    if uri.scheme != "file" or uri.netloc not in ("", "localhost"):
+        raise RuntimeError("the app must resolve Core to a local sibling checkout")
+    resolved_root = unquote(uri.path)
+    if os.name == "nt" and len(resolved_root) >= 3 and resolved_root[0] == "/" and resolved_root[2] == ":":
+        resolved_root = resolved_root[1:]
+    if Path(resolved_root).resolve(strict=True) != core:
+        raise RuntimeError("the app package config does not resolve the accepted Core root")
+    return dart, core, config
+
+
+def run_core_producer(output: Path, digest: Path, *, check=False):
+    dart, core, config = core_producer_configuration()
+    arguments = [
+        str(dart), "--packages=" + str(config),
+        str(core / "tool/interop/canonicalize_capabilities.dart"),
+        "--input", str(SOURCE / "toolchain/capabilities.json"),
+        "--output", str(output), "--digest-output", str(digest),
+    ]
+    if check:
+        arguments.append("--check")
+    return subprocess.run(
+        arguments, cwd=core, capture_output=True, text=True, encoding="utf-8",
+        timeout=120, check=False,
+    )
+
+
+@lru_cache(maxsize=1)
+def captured_core_outputs():
+    """Capture production bytes once; never synthesize a successful pair in Python."""
+    with tempfile.TemporaryDirectory(prefix="json-core-capability-fixture-") as temporary:
+        output = Path(temporary) / "capabilities.json"
+        digest = Path(temporary) / "capabilities.sha256"
+        for check in (False, True):
+            result = run_core_producer(output, digest, check=check)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"accepted Core capability producer failed ({result.returncode}): "
+                    + result.stderr[-4000:],
+                )
+        return output.read_bytes(), digest.read_bytes()
+
+
+def write_core_outputs(directory: Path) -> tuple[Path, Path]:
+    raw, digest_bytes = captured_core_outputs()
+    directory.mkdir(parents=True, exist_ok=True)
+    output, digest = directory / "capabilities.json", directory / "capabilities.sha256"
+    output.write_bytes(raw)
+    digest.write_bytes(digest_bytes)
+    return output, digest
 
 
 def elf(machine=183, kind="pie", alignment=16384, needed=(b"libc.so",), textrel=False):
@@ -444,6 +533,7 @@ class ManifestGenerationTests(unittest.TestCase):
         self.root.mkdir()
         self.inventory = stage_root(self.root)
         self.out = Path(self.temporary.name) / "out"
+        self.core_capabilities, self.core_digest = write_core_outputs(Path(self.temporary.name) / "core")
 
     def tearDown(self):
         self.temporary.cleanup()
@@ -457,6 +547,8 @@ class ManifestGenerationTests(unittest.TestCase):
             "revision": 1,
             "output": self.out,
             "receipt_path": None,
+            "core_capabilities": self.core_capabilities,
+            "core_capabilities_sha256": self.core_digest,
         }
         arguments.update(overrides)
         return generator.generate(**arguments)
@@ -485,8 +577,162 @@ class ManifestGenerationTests(unittest.TestCase):
         self.assertEqual(manifest["capabilities"], capabilities)
         self.assertEqual(inspector.canonical_json(manifest["capabilities"]), capabilities_bytes)
         self.assertEqual(inspector.canonical_json(manifest), manifest_bytes)
+        self.assertEqual(capabilities_bytes, self.core_capabilities.read_bytes())
+        self.assertEqual(capabilities_bytes, captured_core_outputs()[0])
+        self.assertFalse(capabilities_bytes.endswith(b"\n"))
+        self.assertEqual(self.core_digest.read_bytes(), captured_core_outputs()[1])
+        self.assertRegex(self.core_digest.read_bytes(), rb"\A[0-9a-f]{64}\Z")
+        self.assertEqual(report["capabilities"]["sha256"], self.core_digest.read_bytes().decode("ascii"))
         self.assertEqual(report["capabilities"]["sha256"], sha256(capabilities_bytes))
         self.assertEqual(report["manifest"]["sha256"], sha256(manifest_bytes))
+
+    def test_cli_requires_both_core_output_paths(self):
+        base = [
+            "--runtime-inventory", str(self.root / "runtime-inventory.json"),
+            "--runtime-root", str(self.root), "--version", "1.0.0",
+            "--assets-version", "1.0.0", "--revision", "1", "--output", str(self.out),
+        ]
+        for present in ([], ["--core-capabilities", str(self.core_capabilities)],
+                        ["--core-capabilities-sha256", str(self.core_digest)]):
+            with self.subTest(present=present), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    generator.main(base + present)
+                self.assertEqual(failure.exception.code, 2)
+                self.assertFalse(self.out.exists())
+
+    def test_cli_copies_the_real_core_pair_without_changing_the_report_schema(self):
+        report_path = Path(self.temporary.name) / "manifest-report.json"
+        with redirect_stderr(io.StringIO()):
+            result = generator.main([
+                "--runtime-inventory", str(self.root / "runtime-inventory.json"),
+                "--runtime-root", str(self.root), "--version", "1.0.0",
+                "--assets-version", "1.0.0", "--revision", "1", "--output", str(self.out),
+                "--core-capabilities", str(self.core_capabilities),
+                "--core-capabilities-sha256", str(self.core_digest),
+                "--report", str(report_path),
+            ])
+        self.assertEqual(result, 0)
+        report = json.loads(report_path.read_bytes())
+        self.assertEqual(set(report["capabilities"]), {
+            "sha256", "bytes", "revision", "androidActions", "ohosActions", "ohosDelivery",
+        })
+        self.assertEqual(report["capabilities"]["sha256"].encode("ascii"), self.core_digest.read_bytes())
+        self.assertEqual((self.out / "capabilities.json").read_bytes(), captured_core_outputs()[0])
+        self.assertEqual(set(path.name for path in self.out.iterdir()), {"manifest.json", "capabilities.json"})
+        manifest = json.loads((self.out / "manifest.json").read_bytes())
+        self.assertEqual(set(manifest), inspector.MANIFEST_KEYS)
+        self.assertEqual(inspector.canonical_json(manifest["capabilities"]), captured_core_outputs()[0])
+
+    def test_missing_core_output_never_falls_back_to_python(self):
+        for field in ("core_capabilities", "core_capabilities_sha256"):
+            with self.subTest(field=field):
+                with self.assertRaisesRegex(inspector.Rejected, "the Core capability .* is missing"):
+                    self.run_generator(**{field: Path(self.temporary.name) / ("absent-" + field)})
+                self.assertFalse(self.out.exists())
+
+    def test_core_inputs_must_be_regular_non_symlink_files(self):
+        for field, target in (("core_capabilities", self.core_capabilities),
+                              ("core_capabilities_sha256", self.core_digest)):
+            directory = Path(self.temporary.name) / (field + "-directory")
+            directory.mkdir()
+            link = Path(self.temporary.name) / (field + "-link")
+            link.symlink_to(target)
+            for path in (directory, link):
+                with self.subTest(field=field, path=path.name):
+                    with self.assertRaisesRegex(inspector.Rejected, "Core capability .* is not a regular file"):
+                        self.run_generator(**{field: path})
+                    self.assertFalse(self.out.exists())
+
+    def test_core_outputs_are_bounded_before_parsing(self):
+        original, original_digest = captured_core_outputs()
+        oversized = original + b" " * (inspector.CANONICAL_LIMIT + 1 - len(original))
+        for field, path, payload in (
+            ("core_capabilities", self.core_capabilities, oversized),
+            ("core_capabilities_sha256", self.core_digest, original_digest + b"0"),
+        ):
+            with self.subTest(field=field):
+                raw, digest = captured_core_outputs()
+                self.core_capabilities.write_bytes(raw)
+                self.core_digest.write_bytes(digest)
+                path.write_bytes(payload)
+                with self.assertRaisesRegex(inspector.Rejected, "Core capability .* exceeds its byte limit"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_core_digest_rejects_casing_whitespace_and_wrong_length(self):
+        original = captured_core_outputs()[1]
+        for payload in (
+            b"", original[:-1], original + b"0", original.upper(), original + b"\n",
+            original + b"\r\n", b" " + original, b"\xef\xbb\xbf" + original,
+            b"g" + original[1:], b"\xff" + original[1:], original + b"  capabilities.json",
+        ):
+            with self.subTest(digest=payload):
+                self.core_digest.write_bytes(payload)
+                with self.assertRaisesRegex(inspector.Rejected, "Core capability digest"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_core_digest_must_hash_the_exact_output_bytes(self):
+        original = captured_core_outputs()[1]
+        self.core_digest.write_bytes((b"1" if original[:1] == b"0" else b"0") + original[1:])
+        with self.assertRaisesRegex(inspector.Rejected, "Core capability digest differs from its bytes"):
+            self.run_generator()
+        self.assertFalse(self.out.exists())
+
+    def test_noncanonical_or_invalid_core_bytes_with_matching_digest_reject(self):
+        original = captured_core_outputs()[0]
+        mutations = (
+            ("empty", original[:0]),
+            ("LF", original + b"\n"), ("CRLF", original + b"\r\n"),
+            ("space", b" " + original), ("BOM", b"\xef\xbb\xbf" + original),
+            ("invalid UTF-8", original.replace(b'"json"', b'"\xff"', 1)),
+            ("duplicate", original.replace(b'{"language":"json"', b'{"language":"json","language":"json"', 1)),
+            ("schema", original.replace(b'"schema":1', b'"schema":2', 1)),
+        )
+        for name, payload in mutations:
+            with self.subTest(mutation=name):
+                self.assertNotEqual(payload, original)
+                self.core_capabilities.write_bytes(payload)
+                # Negative fixtures mutate captured Core bytes, then bind that mutation.
+                self.core_digest.write_bytes(sha256(payload).encode("ascii"))
+                with self.assertRaises(inspector.Rejected):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_self_consistent_core_outputs_must_match_the_versioned_source(self):
+        original = captured_core_outputs()[0]
+        for before, after in ((b'"revision":1', b'"revision":2'),
+                              (b'"engine":"dart-3.13.5"', b'"engine":"dart-3.13.6"')):
+            with self.subTest(change=after):
+                payload = original.replace(before, after, 1)
+                self.assertNotEqual(payload, original)
+                self.core_capabilities.write_bytes(payload)
+                self.core_digest.write_bytes(sha256(payload).encode("ascii"))
+                with self.assertRaisesRegex(inspector.Rejected, "Core capability output differs from the versioned capability source"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_rejected_core_pair_leaves_existing_outputs_untouched(self):
+        self.run_generator()
+        before = {path.name: path.read_bytes() for path in self.out.iterdir()}
+        self.core_capabilities.write_bytes(captured_core_outputs()[0] + b"\n")
+        with self.assertRaisesRegex(inspector.Rejected, "Core capability digest differs from its bytes"):
+            self.run_generator()
+        self.assertEqual({path.name: path.read_bytes() for path in self.out.iterdir()}, before)
+
+    def test_real_core_check_verifies_staged_bytes_and_never_repairs_drift(self):
+        self.run_generator()
+        output = self.out / "capabilities.json"
+        result = run_core_producer(output, self.core_digest, check=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        drifted = output.read_bytes() + b"\n"
+        output.write_bytes(drifted)
+        digest = self.core_digest.read_bytes()
+        result = run_core_producer(output, self.core_digest, check=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("modified: canonical output", result.stderr)
+        self.assertEqual(output.read_bytes(), drifted)
+        self.assertEqual(self.core_digest.read_bytes(), digest)
 
     def test_worker_layout_is_order_independent(self):
         inventory = json.loads(json.dumps(self.inventory))
@@ -1035,6 +1281,7 @@ class PackageGateTests(unittest.TestCase):
         self.root.mkdir()
         stage_root(self.root)
         self.out = self.root / "assets" / "qfli-toolchain"
+        core_capabilities, core_digest = write_core_outputs(Path(self.temporary.name) / "core")
         generator.generate(
             self.root / "runtime-inventory.json",
             self.root,
@@ -1043,6 +1290,8 @@ class PackageGateTests(unittest.TestCase):
             1,
             self.out,
             None,
+            core_capabilities=core_capabilities,
+            core_capabilities_sha256=core_digest,
         )
         self.manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
 
