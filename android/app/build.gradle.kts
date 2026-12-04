@@ -1,3 +1,5 @@
+import java.io.File
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
@@ -15,7 +17,7 @@ val jsonSharedWorker = jsonSharedWorkerProperty == "true"
 val jsonRuntimeRoot = if (jsonSharedWorker) {
     val supplied = providers.gradleProperty("runtimeRoot").orNull
         ?: error("jsonSharedWorker requires -PruntimeRoot=<verified absolute path>")
-    require(java.io.File(supplied).isAbsolute) { "runtimeRoot must be absolute" }
+    require(File(supplied).isAbsolute) { "runtimeRoot must be absolute" }
     val root = file(supplied)
     require(root.isAbsolute && root.isDirectory) { "runtimeRoot must be an existing absolute directory" }
     root
