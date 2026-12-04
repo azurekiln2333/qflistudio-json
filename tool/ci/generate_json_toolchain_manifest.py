@@ -75,6 +75,8 @@ REQUIRED_NOTICE_PATHS = (
     "notices/nlohmann-json-LICENSE.MIT",
 )
 SDK_ROOT = "assets/qfli-toolchain/data/{abi}/dart-sdk/"
+# Use the inspector's frozen host ceilings without duplicating their values.
+HOST_LIMITS = {name: high for name, (_low, high) in inspector.LIMIT_BOUNDS.items()}
 
 def load_capabilities() -> dict:
     """Load the sole versioned capability source and validate its schema."""
@@ -183,6 +185,10 @@ def runtime_native_rows(inventory: dict, runtime_root: Path) -> list[dict]:
             payload = (directory / name).read_bytes()
             recorded = row.get("sha256")
             inspector.require(
+                row.get("size") == len(payload),
+                f"{abi}/{name} size differs from the recorded size",
+            )
+            inspector.require(
                 recorded == sha256_bytes(payload),
                 f"{abi}/{name} bytes differ from the recorded digest",
             )
@@ -214,12 +220,13 @@ def asset_rows(inventory: dict, runtime_root: Path) -> list[dict]:
     files = worker.get("files")
     inspector.require(isinstance(files, list) and files, "the runtime inventory lacks worker files")
     worker_paths = sorted(explicit(row.get("path"), "a worker file path") for row in files)
-    inspector.require(list(WORKER_ROWS) == worker_paths, "the worker layout differs from the frozen relative layout")
+    inspector.require(sorted(WORKER_ROWS) == worker_paths, "the worker layout differs from the frozen relative layout")
     for row in files:
         path = row["path"]
         on_disk = assets / path
         inspector.require(on_disk.is_file(), f"the staged worker member {path} is missing")
         payload = on_disk.read_bytes()
+        inspector.require(row.get("size") == len(payload), f"the worker member {path} size differs from its record")
         inspector.require(row.get("sha256") == sha256_bytes(payload), f"the worker member {path} differs from its digest")
         declared.append(
             {
@@ -265,8 +272,9 @@ def asset_rows(inventory: dict, runtime_root: Path) -> list[dict]:
             inspector.require(abi == "common", f"worker asset {path} must be common")
             inspector.require(asset_path == ASSET_ROOT + path, f"worker asset {path} has an unexpected source")
             worker_row = next((candidate for candidate in files if candidate.get("path") == path), None)
-            inventoried_workers = {candidate.get("path") for candidate in files}
-            inspector.require(path in inventoried_workers, f"manifest worker asset {path} is absent from worker facts")
+            inspector.require(worker_row is not None, f"manifest worker asset {path} is absent from worker facts")
+            inspector.require(row["size"] == worker_row["size"], f"worker asset {path} size differs from worker facts")
+            inspector.require(row["sha256"] == worker_row["sha256"], f"worker asset {path} digest differs from worker facts")
             manifest_worker_paths.add(path)
             continue
 

@@ -42,58 +42,52 @@ def sha256(data: bytes) -> str:
 
 
 def elf(machine=183, kind="pie", alignment=16384, needed=(b"libc.so",), textrel=False):
-    """Make a real ELF64 with program headers, dynamic tags and a load segment."""
-    names = b"\0.shstrtab\0"
-    strings = b"\0" + b"".join(name + b"\0" for name in needed)
-    head = bytearray(64)
+    """Make a synthetic ELF64 for parser checks, not executable runtime evidence."""
+    header_size, program_size = 64, 56
+    program_offset = header_size
+    program_count = 3 if kind == "pie" else 2
+    interpreter = b"/system/bin/linker64\0" if kind == "pie" else b""
+    interpreter_offset = program_offset + program_size * program_count
     payload = b"native-text-payload"
-    body = bytearray()
-    body.extend(payload)
-    while (64 + len(body)) % 8:
-        body.append(0)
-    dynamic_offset = 64 + len(body)
-    dynamic = bytearray()
-    for index, name in enumerate(needed):
-        dynamic.extend(struct.pack("<qQ", 1, strings.index(name)))
-    dynamic.extend(struct.pack("<qQ", inspector.ELF_DT_STRTAB, 64 + len(body) + len(dynamic) + 16 * 4))
-    dynamic.extend(struct.pack("<qQ", inspector.ELF_DT_STRSZ, len(strings)))
+    payload_offset = (interpreter_offset + len(interpreter) + 7) & ~7
+    dynamic_offset = (payload_offset + len(payload) + 7) & ~7
+
+    strings = bytearray(b"\0")
+    tags = []
+    for name in needed:
+        tags.append((inspector.ELF_DT_NEEDED, len(strings)))
+        strings.extend(name + b"\0")
+    tags.extend(((inspector.ELF_DT_STRTAB, 0), (inspector.ELF_DT_STRSZ, len(strings))))
     if textrel:
-        dynamic.extend(struct.pack("<qQ", inspector.ELF_DT_TEXTREL, 0))
+        tags.append((inspector.ELF_DT_TEXTREL, 0))
     if kind == "pie":
-        dynamic.extend(struct.pack("<qQ", inspector.ELF_DT_FLAGS_1, inspector.ELF_DF_1_PIE))
-    dynamic.extend(struct.pack("<qQ", 0, 0))
-    string_offset = dynamic_offset + len(dynamic)
-    body.extend(dynamic)
-    body.extend(strings)
-    while (64 + len(body)) % 8:
-        body.append(0)
+        tags.append((inspector.ELF_DT_FLAGS_1, inspector.ELF_DF_1_PIE))
+    tags.append((0, 0))
+    string_offset = dynamic_offset + 16 * len(tags)
+    dynamic = b"".join(
+        struct.pack("<qQ", tag, string_offset if tag == inspector.ELF_DT_STRTAB else value)
+        for tag, value in tags
+    )
+    blob = bytearray(string_offset + len(strings))
 
-    phoff = 64 + len(body)
-    phdrs = bytearray()
+    def phdr(p_type, p_flags, offset, filesz, p_align):
+        return struct.pack("<IIQQQQQQ", p_type, p_flags, offset, offset, offset, filesz, filesz, p_align)
 
-    def phdr(p_type, p_flags, offset, vaddr, filesz):
-        return struct.pack("<IIQQQQQQ", p_type, p_flags, offset, vaddr, vaddr, filesz, filesz, alignment)
+    phdrs = []
+    if interpreter:
+        phdrs.append(phdr(inspector.ELF_PT_INTERP, 4, interpreter_offset, len(interpreter), 1))
+    phdrs.append(phdr(inspector.ELF_PT_LOAD, 5, 0, len(blob), alignment))
+    phdrs.append(phdr(inspector.ELF_PT_DYNAMIC, 4, dynamic_offset, len(dynamic), 8))
 
-    phdrs.extend(phdr(1, 5, 0, 0, 64 + len(body)))
-    if kind == "pie":
-        interpreter = b"/system/bin/linker64\0"
-        interp_offset = 64 + len(body) + len(phdrs) + 56
-        body.extend(interpreter)
-        phdrs.extend(phdr(3, 4, interp_offset, interp_offset, len(interpreter)))
-    phdrs.extend(phdr(2, 6, dynamic_offset, dynamic_offset, len(dynamic)))
-
-    blob = bytearray(head)
-    blob[0:4] = b"\x7fELF"
-    blob[4] = 2
-    blob[5] = 1
-    blob[6] = 1
+    blob[:7] = b"\x7fELF\x02\x01\x01"
     struct.pack_into("<HHI", blob, 16, 3, machine, 1)
-    struct.pack_into("<QQQ", blob, 24, 0x1000, phoff, 0)
-    struct.pack_into("<IHHHHHH", blob, 48, 0, 64, 56, 3, 64, 0, 0)
-    blob.extend(body)
-    struct.pack_into("<Q", blob, 32, phoff)
-    struct.pack_into("<H", blob, 56, 3)
-    blob.extend(phdrs)
+    struct.pack_into("<QQQ", blob, 24, payload_offset if kind == "pie" else 0, program_offset, 0)
+    struct.pack_into("<IHHHHHH", blob, 48, 0, header_size, program_size, program_count, 0, 0, 0)
+    blob[program_offset:interpreter_offset] = b"".join(phdrs)
+    blob[interpreter_offset:interpreter_offset + len(interpreter)] = interpreter
+    blob[payload_offset:payload_offset + len(payload)] = payload
+    blob[dynamic_offset:string_offset] = dynamic
+    blob[string_offset:] = strings
     return bytes(blob)
 
 
@@ -154,7 +148,31 @@ def stage_root(root: Path, *, extra_native: int = 0, broken_worker: bool = False
         target.parent.mkdir(parents=True, exist_ok=True)
         payload = f"// {relative}\n".encode() if not broken_worker else b"package:flutter/foundation.dart\n"
         target.write_bytes(payload)
-        worker.append({"path": relative, "size": len(payload), "sha256": sha256(payload)})
+        worker.append(
+            {
+                "path": relative,
+                "abi": "common",
+                "size": len(payload),
+                "sha256": sha256(payload),
+                "source": {"assetPath": f"qfli-toolchain/{relative}"},
+            }
+        )
+
+    notices = []
+    for relative in generator.REQUIRED_NOTICE_PATHS:
+        target = root / "assets" / "qfli-toolchain" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = f"Synthetic dependency notice for {relative}\n".encode()
+        target.write_bytes(payload)
+        notices.append(
+            {
+                "path": relative,
+                "abi": "common",
+                "size": len(payload),
+                "sha256": sha256(payload),
+                "source": {"assetPath": f"qfli-toolchain/{relative}"},
+            }
+        )
 
     inventory = {
         "schemaVersion": 1,
@@ -170,12 +188,12 @@ def stage_root(root: Path, *, extra_native: int = 0, broken_worker: bool = False
             "claim": "acquisition chain only",
         },
         "abis": abis,
-        "worker": {"entry": "toolchain/json_worker.dart", "files": worker},
+        "worker": {"entry": "toolchain/json_worker.dart", "files": sorted(worker, key=lambda row: row["path"])},
         "manifestAssets": {
             "archives": [],
             "files": sorted(
-                [*worker, *(row for entry in abis for row in entry["data"])],
-                key=lambda row: (row["path"], row.get("abi", "")),
+                [dict(row) for row in (*worker, *notices, *(row for entry in abis for row in entry["data"]))],
+                key=lambda row: (row["path"], row["abi"]),
             ),
             "links": [],
         },
@@ -368,6 +386,108 @@ class ManifestGenerationTests(unittest.TestCase):
         self.assertEqual(report["capabilities"]["sha256"], sha256(capabilities_bytes))
         self.assertEqual(report["manifest"]["sha256"], sha256(manifest_bytes))
 
+    def test_worker_layout_is_order_independent(self):
+        inventory = json.loads(json.dumps(self.inventory))
+        inventory["worker"]["files"].reverse()
+        inventory["manifestAssets"]["files"].reverse()
+        (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+        report = self.run_generator()
+        self.assertEqual(report["qualification"], "source-claim")
+        manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
+        workers = [row for row in manifest["assets"]["files"] if row["path"] in WORKER_ROWS]
+        self.assertEqual([row["path"] for row in workers], sorted(WORKER_ROWS))
+        for row in workers:
+            self.assertEqual(row["abi"], "common")
+            self.assertEqual(row["source"], {"assetPath": "qfli-toolchain/" + row["path"]})
+
+    def test_worker_inventory_rejects_missing_duplicate_or_unexpected_paths(self):
+        for mutation in ("missing", "duplicate", "unexpected"):
+            with self.subTest(mutation=mutation):
+                inventory = json.loads(json.dumps(self.inventory))
+                rows = inventory["worker"]["files"]
+                if mutation == "missing":
+                    rows.pop()
+                elif mutation == "duplicate":
+                    rows.append(dict(rows[0]))
+                else:
+                    rows[0]["path"] = "worker/unexpected.dart"
+                (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+                with self.assertRaisesRegex(inspector.Rejected, "the worker layout differs from the frozen relative layout"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_worker_size_must_match_staged_bytes(self):
+        inventory = json.loads(json.dumps(self.inventory))
+        inventory["worker"]["files"][0]["size"] += 1
+        (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaisesRegex(inspector.Rejected, "the worker member .* size differs from its record"):
+            self.run_generator()
+        self.assertFalse(self.out.exists())
+
+    def test_manifest_worker_records_require_full_schema(self):
+        for field in ("abi", "source"):
+            with self.subTest(field=field):
+                inventory = json.loads(json.dumps(self.inventory))
+                row = next(row for row in inventory["manifestAssets"]["files"] if row["path"] in WORKER_ROWS)
+                del row[field]
+                (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+                with self.assertRaisesRegex(inspector.Rejected, "runtime manifest asset record"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_manifest_worker_records_must_match_worker_facts(self):
+        for field in ("size", "sha256"):
+            with self.subTest(field=field):
+                inventory = json.loads(json.dumps(self.inventory))
+                row = next(row for row in inventory["manifestAssets"]["files"] if row["path"] in WORKER_ROWS)
+                row[field] = row["size"] + 1 if field == "size" else "0" * 64
+                (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+                reason = "size" if field == "size" else "digest"
+                with self.assertRaisesRegex(inspector.Rejected, f"worker asset .* {reason} differs from worker facts"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_manifest_worker_inventory_must_be_complete(self):
+        inventory = json.loads(json.dumps(self.inventory))
+        inventory["manifestAssets"]["files"] = [
+            row for row in inventory["manifestAssets"]["files"] if row["path"] != WORKER_ROWS[0]
+        ]
+        (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaisesRegex(inspector.Rejected, "the runtime manifest asset inventory omits or adds worker files"):
+            self.run_generator()
+        self.assertFalse(self.out.exists())
+
+    def test_both_dependency_notices_are_required(self):
+        for path in generator.REQUIRED_NOTICE_PATHS:
+            with self.subTest(path=path):
+                inventory = json.loads(json.dumps(self.inventory))
+                inventory["manifestAssets"]["files"] = [
+                    row for row in inventory["manifestAssets"]["files"] if row["path"] != path
+                ]
+                (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+                with self.assertRaisesRegex(inspector.Rejected, "the runtime manifest asset inventory omits or adds dependency notices"):
+                    self.run_generator()
+                self.assertFalse(self.out.exists())
+
+    def test_dependency_notice_records_must_match_staged_bytes(self):
+        for path in generator.REQUIRED_NOTICE_PATHS:
+            for field in ("size", "sha256"):
+                with self.subTest(path=path, field=field):
+                    inventory = json.loads(json.dumps(self.inventory))
+                    row = next(row for row in inventory["manifestAssets"]["files"] if row["path"] == path)
+                    row[field] = row["size"] + 1 if field == "size" else "0" * 64
+                    (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+                    reason = "size differs from its record" if field == "size" else "differs from its digest"
+                    with self.assertRaisesRegex(inspector.Rejected, f"dependency notice .* {reason}"):
+                        self.run_generator()
+                    self.assertFalse(self.out.exists())
+
+    def test_limits_use_the_frozen_host_ceilings(self):
+        self.run_generator()
+        manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["limits"], {name: high for name, (_low, high) in inspector.LIMIT_BOUNDS.items()})
+        self.assertEqual(manifest["limits"]["artifactBytes"], 33554432)
+
     def test_two_abi_native_inventory_is_complete(self):
         report = self.run_generator()
         self.assertEqual(sorted(report["manifest"]["nativeByAbi"]), ["arm64-v8a", "x86_64"])
@@ -395,9 +515,18 @@ class ManifestGenerationTests(unittest.TestCase):
             self.run_generator()
 
     def test_native_digest_mismatch_rejects(self):
-        (self.root / "jniLibs" / "arm64-v8a" / generator.VM_FILE).write_bytes(elf(machine=183, textrel=True))
-        with self.assertRaises(inspector.Rejected):
+        target = self.root / "jniLibs" / "arm64-v8a" / generator.VM_FILE
+        target.write_bytes(target.read_bytes().replace(b"native-text-payload", b"native-text-drifted"))
+        with self.assertRaisesRegex(inspector.Rejected, "bytes differ from the recorded digest"):
             self.run_generator()
+
+    def test_native_size_mismatch_rejects(self):
+        inventory = json.loads(json.dumps(self.inventory))
+        inventory["abis"][0]["native"][0]["size"] += 1
+        (self.root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
+        with self.assertRaisesRegex(inspector.Rejected, "size differs from the recorded size"):
+            self.run_generator()
+        self.assertFalse(self.out.exists())
 
     def test_worker_package_import_is_rejected_by_asset_digest(self):
         inventory = stage_root(self.root, broken_worker=True)
@@ -407,8 +536,8 @@ class ManifestGenerationTests(unittest.TestCase):
         )
         # A payload edit after staging invalidates the recorded digest.
         target = self.root / "assets" / "qfli-toolchain" / WORKER_ROWS[0]
-        target.write_bytes(target.read_bytes() + b"// drift\n")
-        with self.assertRaises(inspector.Rejected):
+        target.write_bytes(b"!" + target.read_bytes()[1:])
+        with self.assertRaisesRegex(inspector.Rejected, "the worker member .* differs from its digest"):
             self.run_generator()
 
     def test_unqualified_receipt_stays_source_claim(self):
@@ -479,7 +608,7 @@ class ManifestGenerationTests(unittest.TestCase):
 
 
 class PackageGateTests(unittest.TestCase):
-    """Exercise the inspector against a real synthesized APK."""
+    """Check manifest gates and synthetic package fixtures, not APK acceptance."""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -499,21 +628,20 @@ class PackageGateTests(unittest.TestCase):
         self.manifest = json.loads((self.out / "manifest.json").read_text(encoding="utf-8"))
 
     def tearDown(self):
-        self.temporary.close()
+        self.temporary.cleanup()
 
     def build_apk(self, manifest: dict | None = None, drop: str | None = None) -> Path:
         manifest = manifest or self.manifest
         members: list[tuple[str, bytes]] = []
         members.append(("AndroidManifest.xml", b"\x03\x00\x08\x00" + bytes(4)))
+        members.append(("assets/" + inspector.MANIFEST_ASSET, inspector.canonical_json(manifest)))
+        members.append(("assets/" + inspector.CAPABILITIES_ASSET, inspector.canonical_json(manifest["capabilities"])))
         for row in manifest["nativeFiles"]:
             payload = (self.root / "jniLibs" / row["abi"] / row["file"]).read_bytes()
             members.append((f"lib/{row['abi']}/{row['file']}", payload))
         for row in manifest["assets"]["files"]:
             member = "assets/" + row["source"]["assetPath"]
-            if row["path"] in WORKER_ROWS:
-                payload = (self.root / "assets" / "qfli-toolchain" / row["path"]).read_bytes()
-            else:
-                payload = (self.root / "assets" / "qfli-toolchain" / "data" / row["abi"] / row["path"]).read_bytes()
+            payload = (self.root / member).read_bytes()
             members.append((member, payload))
         apk = Path(self.temporary.name) / f"qfli-toolchain-json-1.0.0-android-arm64-x64.apk"
         buffer = io.BytesIO()
@@ -521,6 +649,8 @@ class PackageGateTests(unittest.TestCase):
             warnings.simplefilter("ignore", UserWarning)
             with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as bundle:
                 for name, payload in members:
+                    if name == drop:
+                        continue
                     info = zipfile.ZipInfo(name)
                     info.compress_type = zipfile.ZIP_STORED
                     bundle.writestr(info, payload)
@@ -541,6 +671,50 @@ class PackageGateTests(unittest.TestCase):
             files = sorted(row["file"] for row in rows if row["abi"] == abi)
             self.assertEqual(files, [generator.DRIVER_FILE, generator.VM_FILE])
 
+    def test_staged_assets_and_documents_match_packaged_bytes(self):
+        with zipfile.ZipFile(self.build_apk()) as bundle:
+            for row in self.manifest["assets"]["files"]:
+                member = "assets/" + row["source"]["assetPath"]
+                payload = bundle.read(member)
+                self.assertEqual(payload, (self.root / member).read_bytes())
+                self.assertEqual(len(payload), row["size"])
+                self.assertEqual(sha256(payload), row["sha256"])
+            for path in generator.REQUIRED_NOTICE_PATHS:
+                self.assertIn("assets/qfli-toolchain/" + path, bundle.namelist())
+            for asset in (inspector.MANIFEST_ASSET, inspector.CAPABILITIES_ASSET):
+                self.assertEqual(bundle.read("assets/" + asset), (self.root / "assets" / asset).read_bytes())
+
+    def test_elf_header_offsets_and_dynamic_layout_are_coherent(self):
+        for machine in (183, 62):
+            for kind in ("pie", "shared"):
+                for needed in ((), (b"libc.so",), (b"libc.so", b"libm.so", b"libdl.so")):
+                    for textrel in (False, True):
+                        with self.subTest(machine=machine, kind=kind, needed=needed, textrel=textrel):
+                            payload = elf(machine=machine, kind=kind, needed=needed, textrel=textrel)
+                            program_offset = struct.unpack_from("<Q", payload, 32)[0]
+                            program_size, program_count = struct.unpack_from("<HH", payload, 54)
+                            self.assertEqual(program_offset, 64)
+                            self.assertEqual(program_size, 56)
+                            self.assertEqual(program_count, 3 if kind == "pie" else 2)
+                            program_end = program_offset + program_size * program_count
+                            self.assertLessEqual(program_end, len(payload))
+                            for index in range(program_count):
+                                header = struct.unpack_from("<IIQQQQQQ", payload, program_offset + index * program_size)
+                                p_type, _flags, offset, vaddr, _paddr, size, mem_size, _alignment = header
+                                self.assertEqual(vaddr, offset)
+                                self.assertEqual(size, mem_size)
+                                self.assertLessEqual(offset + size, len(payload))
+                                if p_type in (inspector.ELF_PT_INTERP, inspector.ELF_PT_DYNAMIC):
+                                    self.assertGreaterEqual(offset, program_end)
+                            info = inspector.inspect_elf(payload)
+                            self.assertEqual(info.machine, machine)
+                            self.assertEqual(info.kind, 3)
+                            self.assertEqual(info.interpreter, "/system/bin/linker64" if kind == "pie" else None)
+                            self.assertEqual(info.needed, tuple(name.decode() for name in needed))
+                            self.assertEqual(info.pie_flag, kind == "pie")
+                            self.assertEqual(info.text_relocations, int(textrel))
+                            self.assertEqual(info.load_alignments, (16384,))
+
     def test_elf_classifier_separates_pie_from_shared(self):
         pie = inspector.inspect_elf(elf(machine=183, kind="pie"))
         shared = inspector.inspect_elf(elf(machine=62, kind="shared"))
@@ -557,7 +731,7 @@ class PackageGateTests(unittest.TestCase):
 
     def test_unknown_native_kind_is_rejected(self):
         rows = [dict(row) for row in self.manifest["nativeFiles"]]
-        rows[0]["kind"] = "data"
+        rows[0]["kind"] = "executable"
         with self.assertRaises(inspector.Rejected):
             inspector.validate_native_files(rows, list(generator.ABIS))
 
