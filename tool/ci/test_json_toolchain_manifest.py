@@ -1,8 +1,8 @@
-"""Cloud-only regressions for the JSON manifest and capability generator.
+"""Cloud-only regressions for the JSON generator and real package inspector.
 
-Every case builds its own synthetic staged runtime root inside ``tempfile`` and
-runs the real generator and the real canonical self-test. Nothing here mocks the
-manifest, the capability document or the canonicalizer.
+Synthetic staged roots, ZIP32 containers and binary manifests exercise the
+production readers without mocking them. ``zipfile`` only writes fixtures.
+Synthetic packages prove parser/gate behavior, not execution or signing.
 """
 from __future__ import annotations
 
@@ -11,12 +11,14 @@ import io
 import json
 import os
 from pathlib import Path
+import stat
 import struct
 import sys
 import tempfile
 import unittest
 import warnings
 import zipfile
+import zlib
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise RuntimeError("cloud-only: manifest regressions run in GitHub Actions")
@@ -200,6 +202,106 @@ def stage_root(root: Path, *, extra_native: int = 0, broken_worker: bool = False
     }
     (root / "runtime-inventory.json").write_text(json.dumps(inventory), encoding="utf-8")
     return inventory
+
+
+def manifest_elements(manifest, *, has_code="false", label="QFLI JSON toolchain"):
+    attributes = []
+    if has_code is not None:
+        attributes.append(("hasCode", has_code))
+    if label is not None:
+        attributes.append(("label", label))
+    elements = [
+        inspector.AxmlElement("manifest", (("package", generator.APPLICATION_ID),)),
+        inspector.AxmlElement("application", tuple(attributes)),
+    ]
+    for key, value in (
+        ("protocol", "qfli-toolchain/1"),
+        ("language", "json"),
+        ("version", manifest["toolchainVersion"]),
+        ("actions", json.dumps(manifest["actions"], separators=(",", ":"))),
+        ("commands", json.dumps(manifest["commands"], separators=(",", ":"))),
+        ("assetsVersion", manifest["assets"]["version"]),
+        ("manifest", "qfli-toolchain/manifest.json"),
+    ):
+        elements.append(inspector.AxmlElement(
+            "meta-data", (("name", "com.azurekiln.qfli.toolchain." + key), ("value", value)),
+        ))
+    return elements
+
+
+def binary_manifest(elements, *, include_raw=False):
+    """Encode a real string pool and typed AXML nodes, with optional raw text."""
+    namespace = "http://schemas.android.com/apk/res/android"
+    strings = ["android", namespace]
+    for element in elements:
+        for text in (element.tag, *(item for pair in element.attributes for item in pair)):
+            if text not in strings:
+                strings.append(text)
+    indices = {text: index for index, text in enumerate(strings)}
+
+    def length(value):
+        return bytes((value,)) if value < 128 else bytes((0x80 | (value >> 8), value & 0xFF))
+
+    offsets = []
+    pool_data = bytearray()
+    for text in strings:
+        offsets.append(len(pool_data))
+        raw = text.encode("utf-8")
+        pool_data.extend(length(len(text.encode("utf-16-le")) // 2) + length(len(raw)) + raw + b"\0")
+    pool_data.extend(bytes(-len(pool_data) % 4))
+    strings_start = 28 + 4 * len(strings)
+    pool = struct.pack("<HHI5I", 1, 28, strings_start + len(pool_data), len(strings), 0, 0x100, strings_start, 0)
+    pool += b"".join(struct.pack("<I", offset) for offset in offsets) + pool_data
+
+    def node(kind, body):
+        return struct.pack("<HHIII", kind, 16, 16 + len(body), 1, 0xFFFFFFFF) + body
+
+    chunks = [pool, node(0x0100, struct.pack("<II", indices["android"], indices[namespace]))]
+    for element in elements:
+        attributes = bytearray()
+        for key, value in element.attributes:
+            value_type, value_data = 3, indices[value]
+            if key == "hasCode":
+                value_type, value_data = 0x12, 0xFFFFFFFF if value == "true" else 0
+            attributes.extend(struct.pack(
+                "<IIIHBBI", 0xFFFFFFFF if key == "package" else indices[namespace],
+                indices[key], indices[value] if include_raw else 0xFFFFFFFF, 8, 0, value_type, value_data,
+            ))
+        body = struct.pack("<II6H", 0xFFFFFFFF, indices[element.tag], 20, 20, len(element.attributes), 0, 0, 0)
+        chunks.append(node(0x0102, body + attributes))
+        if element.tag not in ("manifest", "application"):
+            chunks.append(node(0x0103, struct.pack("<II", 0xFFFFFFFF, indices[element.tag])))
+    for tag in ("application", "manifest"):
+        chunks.append(node(0x0103, struct.pack("<II", 0xFFFFFFFF, indices[tag])))
+    chunks.append(node(0x0101, struct.pack("<II", indices["android"], indices[namespace])))
+    body = b"".join(chunks)
+    return struct.pack("<HHI", 3, 8, 8 + len(body)) + body
+
+
+def zip_bytes(members, *, compression=zipfile.ZIP_STORED, aligned=False, descriptor=False):
+    """Use zipfile only as the fixture writer, never as the inspector."""
+    class NonSeekingBuffer(io.BytesIO):
+        def seek(self, *args):
+            raise OSError("synthetic descriptor output does not seek")
+
+    buffer = NonSeekingBuffer() if descriptor else io.BytesIO()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        with zipfile.ZipFile(buffer, "w") as bundle:
+            bundle.comment = b"synthetic archive comment"
+            for name, payload in members:
+                info = zipfile.ZipInfo(name)
+                info.create_system = 3
+                info.external_attr = (stat.S_IFREG | 0o644) << 16
+                info.compress_type = compression
+                info.comment = b"synthetic central comment"
+                padding = 3
+                if aligned:
+                    alignment = 16384 if name.startswith("lib/") else 4
+                    padding = -(buffer.tell() + 30 + len(name.encode("utf-8")) + 4) % alignment
+                info.extra = struct.pack("<HH", 0xCAFE, padding) + bytes(padding)
+                bundle.writestr(info, payload)
+    return buffer.getvalue()
 
 
 class CanonicalVectorTests(unittest.TestCase):
@@ -607,8 +709,128 @@ class ManifestGenerationTests(unittest.TestCase):
         )
 
 
+class ZipReaderTests(unittest.TestCase):
+    MEMBERS = (
+        ("assets/qfli-toolchain/first.txt", b"first\0payload" * 30),
+        ("assets/qfli-toolchain/second-é.txt", b"second\xffpayload" * 40),
+    )
+
+    def positions(self, blob):
+        eocd = blob.rfind(b"PK\x05\x06")
+        self.assertGreaterEqual(eocd, 0)
+        central = struct.unpack_from("<I", blob, eocd + 16)[0]
+        self.assertEqual(blob[central:central + 4], b"PK\x01\x02")
+        local = struct.unpack_from("<I", blob, central + 42)[0]
+        self.assertEqual(blob[local:local + 4], b"PK\x03\x04")
+        return central, local
+
+    def test_zip32_offsets_read_stored_deflated_and_descriptor_members(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            for descriptor in (False, True):
+                with self.subTest(compression=compression, descriptor=descriptor):
+                    blob = zip_bytes(self.MEMBERS, compression=compression, descriptor=descriptor)
+                    entries = inspector.read_zip(blob)
+                    self.assertEqual(list(entries), [name for name, _payload in self.MEMBERS])
+                    central, _local = self.positions(blob)
+                    for name, payload in self.MEMBERS:
+                        entry = entries[name]
+                        local = struct.unpack_from("<I", blob, central + 42)[0]
+                        name_size, extra_size = struct.unpack_from("<HH", blob, local + 26)
+                        self.assertEqual(entry.header, local)
+                        self.assertEqual(entry.data, local + 30 + name_size + extra_size)
+                        self.assertEqual(entry.method, compression)
+                        self.assertEqual(entry.size, len(payload))
+                        self.assertEqual(entry.compressed_size, struct.unpack_from("<I", blob, central + 20)[0])
+                        self.assertEqual(entry.crc32, zlib.crc32(payload))
+                        self.assertEqual(inspector.extract_member(blob, entry), payload)
+                        name_size, extra_size, comment_size = struct.unpack_from("<HHH", blob, central + 28)
+                        central += 46 + name_size + extra_size + comment_size
+                    self.assertGreater(entries[self.MEMBERS[1][0]].header, 0)
+
+    def test_payload_crc_is_verified_by_the_actual_reader(self):
+        for compression in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            with self.subTest(compression=compression):
+                blob = bytearray(zip_bytes(self.MEMBERS, compression=compression))
+                central, local = self.positions(blob)
+                wrong_crc = zlib.crc32(self.MEMBERS[0][1]) ^ 1
+                struct.pack_into("<I", blob, central + 16, wrong_crc)
+                struct.pack_into("<I", blob, local + 14, wrong_crc)
+                entry = inspector.read_zip(blob)[self.MEMBERS[0][0]]
+                with self.assertRaisesRegex(inspector.Rejected, "a ZIP member CRC differs from its payload"):
+                    inspector.extract_member(blob, entry)
+
+    def test_deflated_stream_must_finish_within_its_declared_bytes(self):
+        original = zip_bytes(self.MEMBERS[:1], compression=zipfile.ZIP_DEFLATED)
+        central, local = self.positions(original)
+        entry = inspector.read_zip(original)[self.MEMBERS[0][0]]
+        for delta in (-1, 1):
+            with self.subTest(compressed_size_delta=delta):
+                blob = bytearray(original)
+                central_position = central
+                if delta > 0:
+                    # Keep trailing stream bytes outside all other ZIP records.
+                    blob[central:central] = b"x"
+                    central_position += 1
+                    eocd = blob.rfind(b"PK\x05\x06")
+                    struct.pack_into("<I", blob, eocd + 16, central_position)
+                size = entry.compressed_size + delta
+                struct.pack_into("<I", blob, central_position + 20, size)
+                struct.pack_into("<I", blob, local + 18, size)
+                entries = inspector.read_zip(blob)
+                with self.assertRaisesRegex(inspector.Rejected, "a deflated ZIP member has an"):
+                    inspector.extract_member(blob, entries[entry.name])
+
+    def test_deflated_output_cannot_exceed_the_declared_size(self):
+        blob = bytearray(zip_bytes(self.MEMBERS, compression=zipfile.ZIP_DEFLATED))
+        central, local = self.positions(blob)
+        struct.pack_into("<I", blob, central + 24, 1)
+        struct.pack_into("<I", blob, local + 22, 1)
+        entry = inspector.read_zip(blob)[self.MEMBERS[0][0]]
+        with self.assertRaisesRegex(inspector.Rejected, "a deflated ZIP member has an inconsistent size"):
+            inspector.extract_member(blob, entry)
+
+    def test_local_header_duplicates_cannot_override_the_directory(self):
+        original = zip_bytes(self.MEMBERS)
+        _central, local = self.positions(original)
+        for relative, pattern in (
+            (6, "flags or method differ"), (8, "flags or method differ"),
+            (14, "size or CRC differ"), (18, "size or CRC differ"),
+            (22, "size or CRC differ"), (30, "member name differ"),
+        ):
+            with self.subTest(local_offset=relative):
+                blob = bytearray(original)
+                blob[local + relative] ^= 1
+                with self.assertRaisesRegex(inspector.Rejected, pattern):
+                    inspector.read_zip(blob)
+
+    def test_encryption_links_duplicates_and_member_bounds_remain_rejected(self):
+        original = zip_bytes(self.MEMBERS)
+        central, local = self.positions(original)
+        for flag in (1, 0x40, 0x2000):
+            with self.subTest(flag=flag):
+                blob = bytearray(original)
+                struct.pack_into("<H", blob, central + 8, flag)
+                struct.pack_into("<H", blob, local + 6, flag)
+                with self.assertRaisesRegex(inspector.Rejected, "encrypted ZIP member"):
+                    inspector.read_zip(blob)
+        for mode in (stat.S_IFLNK | 0o777, stat.S_IFIFO | 0o644):
+            with self.subTest(mode=mode):
+                blob = bytearray(original)
+                struct.pack_into("<I", blob, central + 38, mode << 16)
+                with self.assertRaisesRegex(inspector.Rejected, "link or special file"):
+                    inspector.read_zip(blob)
+        with self.assertRaisesRegex(inspector.Rejected, "repeats a ZIP member name"):
+            inspector.read_zip(zip_bytes((self.MEMBERS[0], self.MEMBERS[0])))
+        with self.assertRaisesRegex(inspector.Rejected, "too many ZIP members"):
+            inspector.read_zip(original, limit_members=1)
+        blob = bytearray(original)
+        struct.pack_into("<I", blob, central + 24, inspector.MAX_ZIP_MEMBER_BYTES + 1)
+        with self.assertRaisesRegex(inspector.Rejected, "ZIP member exceeds its byte limit"):
+            inspector.read_zip(blob)
+
+
 class PackageGateTests(unittest.TestCase):
-    """Check manifest gates and synthetic package fixtures, not APK acceptance."""
+    """Exercise the real inspector with synthetic packages, not APK acceptance."""
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -630,10 +852,10 @@ class PackageGateTests(unittest.TestCase):
     def tearDown(self):
         self.temporary.cleanup()
 
-    def build_apk(self, manifest: dict | None = None, drop: str | None = None) -> Path:
+    def build_apk(self, manifest: dict | None = None, drop: str | None = None, *, extra=()) -> Path:
         manifest = manifest or self.manifest
         members: list[tuple[str, bytes]] = []
-        members.append(("AndroidManifest.xml", b"\x03\x00\x08\x00" + bytes(4)))
+        members.append(("AndroidManifest.xml", binary_manifest(manifest_elements(manifest))))
         members.append(("assets/" + inspector.MANIFEST_ASSET, inspector.canonical_json(manifest)))
         members.append(("assets/" + inspector.CAPABILITIES_ASSET, inspector.canonical_json(manifest["capabilities"])))
         for row in manifest["nativeFiles"]:
@@ -643,19 +865,13 @@ class PackageGateTests(unittest.TestCase):
             member = "assets/" + row["source"]["assetPath"]
             payload = (self.root / member).read_bytes()
             members.append((member, payload))
-        apk = Path(self.temporary.name) / f"qfli-toolchain-json-1.0.0-android-arm64-x64.apk"
-        buffer = io.BytesIO()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as bundle:
-                for name, payload in members:
-                    if name == drop:
-                        continue
-                    info = zipfile.ZipInfo(name)
-                    info.compress_type = zipfile.ZIP_STORED
-                    bundle.writestr(info, payload)
-        apk.write_bytes(buffer.getvalue())
+        members.extend(extra)
+        apk = Path(self.temporary.name) / "qfli-toolchain-json-1.0.0-android-arm64-x64.apk"
+        apk.write_bytes(zip_bytes([(name, payload) for name, payload in members if name != drop], aligned=True))
         return apk
+
+    def inspect_apk(self, apk):
+        return inspector.inspect_package(apk, self.root, "1.0.0", "1", "unsigned")
 
     def test_capability_bytes_match_the_packaged_documents(self):
         capabilities = (self.out / "capabilities.json").read_bytes()
@@ -669,20 +885,54 @@ class PackageGateTests(unittest.TestCase):
         rows = inspector.validate_native_files(self.manifest["nativeFiles"], list(generator.ABIS))
         for abi in generator.ABIS:
             files = sorted(row["file"] for row in rows if row["abi"] == abi)
-            self.assertEqual(files, [generator.DRIVER_FILE, generator.VM_FILE])
+            self.assertEqual(files, sorted([generator.DRIVER_FILE, generator.VM_FILE]))
 
     def test_staged_assets_and_documents_match_packaged_bytes(self):
-        with zipfile.ZipFile(self.build_apk()) as bundle:
-            for row in self.manifest["assets"]["files"]:
-                member = "assets/" + row["source"]["assetPath"]
-                payload = bundle.read(member)
-                self.assertEqual(payload, (self.root / member).read_bytes())
-                self.assertEqual(len(payload), row["size"])
-                self.assertEqual(sha256(payload), row["sha256"])
-            for path in generator.REQUIRED_NOTICE_PATHS:
-                self.assertIn("assets/qfli-toolchain/" + path, bundle.namelist())
-            for asset in (inspector.MANIFEST_ASSET, inspector.CAPABILITIES_ASSET):
-                self.assertEqual(bundle.read("assets/" + asset), (self.root / "assets" / asset).read_bytes())
+        data = self.build_apk().read_bytes()
+        entries = inspector.read_zip(data)
+        for row in self.manifest["assets"]["files"]:
+            member = "assets/" + row["source"]["assetPath"]
+            payload = inspector.extract_member(data, entries[member])
+            self.assertEqual(payload, (self.root / member).read_bytes())
+            self.assertEqual(len(payload), row["size"])
+            self.assertEqual(sha256(payload), row["sha256"])
+        for path in generator.REQUIRED_NOTICE_PATHS:
+            self.assertIn("assets/qfli-toolchain/" + path, entries)
+        for asset in (inspector.MANIFEST_ASSET, inspector.CAPABILITIES_ASSET):
+            payload = inspector.extract_member(data, entries["assets/" + asset])
+            self.assertEqual(payload, (self.root / "assets" / asset).read_bytes())
+
+    def test_synthetic_labelled_apk_passes_the_actual_package_inspector(self):
+        report = self.inspect_apk(self.build_apk())
+        self.assertEqual(report["status"], "package-gate-passed")
+        self.assertEqual(report["application"], {"label": "QFLI JSON toolchain", "hasCode": "false"})
+        self.assertEqual(report["nativeByAbi"], {"arm64-v8a": 2, "x86_64": 2})
+        self.assertEqual(report["assets"]["members"], len(self.manifest["assets"]["files"]))
+        self.assertTrue(report["alignment"]["zipAlign4"])
+        self.assertTrue(report["alignment"]["zipAlign16k"])
+        self.assertFalse(report["acceptance"]["releaseSigning"])
+        self.assertEqual(report["signing"]["state"], "unsigned")
+
+    def test_missing_asset_is_rejected_through_the_actual_package_inspector(self):
+        member = "assets/qfli-toolchain/" + WORKER_ROWS[0]
+        apk = self.build_apk(drop=member)
+        with self.assertRaisesRegex(inspector.Rejected, "the APK lacks a declared asset member " + member):
+            self.inspect_apk(apk)
+
+    def test_extra_asset_is_rejected_through_the_actual_package_inspector(self):
+        apk = self.build_apk(extra=(("assets/qfli-toolchain/undeclared.txt", b"extra"),))
+        with self.assertRaisesRegex(inspector.Rejected, "the APK carries an undeclared asset member or lacks a declared one"):
+            self.inspect_apk(apk)
+
+    def test_native_inventory_gate_is_preserved_through_the_actual_inspector(self):
+        member = "lib/arm64-v8a/libunexpected.so"
+        apk = self.build_apk(extra=((member, elf(kind="shared")),))
+        with self.assertRaisesRegex(inspector.Rejected, "undeclared or missing native member for arm64-v8a"):
+            self.inspect_apk(apk)
+        member = "lib/x86_64/" + generator.DRIVER_FILE
+        apk = self.build_apk(drop=member)
+        with self.assertRaisesRegex(inspector.Rejected, "the APK lacks an inventoried native member " + member):
+            self.inspect_apk(apk)
 
     def test_elf_header_offsets_and_dynamic_layout_are_coherent(self):
         for machine in (183, 62):
@@ -773,39 +1023,47 @@ class PackageGateTests(unittest.TestCase):
         with self.assertRaises(inspector.Rejected):
             inspector.check_manifest_elements(elements, {"version": "1.0.0"})
 
-    def test_merged_manifest_surface(self):
-        actions = json.dumps(self.manifest["actions"], separators=(",", ":"))
-        elements = [
-            inspector.AxmlElement("manifest", ()),
-            inspector.AxmlElement("application", (("hasCode", "false"),)),
-        ]
-        for key, value in (
-            ("protocol", "qfli-toolchain/1"),
-            ("language", "json"),
-            ("version", "1.0.0"),
-            ("actions", actions),
-            ("commands", "{}"),
-            ("assetsVersion", "1.0.0"),
-            ("manifest", "qfli-toolchain/manifest.json"),
-        ):
-            elements.append(
-                inspector.AxmlElement(
-                    "meta-data",
-                    (("name", "com.azurekiln.qfli.toolchain." + key), ("value", value)),
-                )
-            )
+    def test_merged_manifest_surface_accepts_the_existing_application_label(self):
+        elements = manifest_elements(self.manifest)
         merged = inspector.check_manifest_elements(elements, {"version": "1.0.0"})
         self.assertEqual(merged["actions"], self.manifest["actions"])
         self.assertEqual(merged["commands"], {})
+        self.assertEqual(merged["application"], {"label": "QFLI JSON toolchain", "hasCode": "false"})
+
+    def test_binary_manifest_decodes_compiled_strings_and_booleans(self):
+        for has_code in ("false", "true"):
+            for include_raw in (False, True):
+                with self.subTest(has_code=has_code, include_raw=include_raw):
+                    elements = manifest_elements(self.manifest, has_code=has_code)
+                    self.assertEqual(inspector.parse_axml(binary_manifest(elements, include_raw=include_raw)), elements)
+                    if has_code == "true":
+                        with self.assertRaisesRegex(inspector.Rejected, "must explicitly declare hasCode=false"):
+                            inspector.check_manifest_elements(inspector.parse_axml(binary_manifest(elements)), {})
+
+    def test_manifest_requires_explicit_has_code_false(self):
+        for has_code in (None, "true", "0"):
+            with self.subTest(has_code=has_code):
+                elements = manifest_elements(self.manifest, has_code=has_code)
+                with self.assertRaisesRegex(inspector.Rejected, "must explicitly declare hasCode=false"):
+                    inspector.check_manifest_elements(elements, {"version": "1.0.0"})
+        elements = manifest_elements(self.manifest, label=None)
+        merged = inspector.check_manifest_elements(elements, {"version": "1.0.0"})
+        self.assertEqual(merged["application"], {"label": None, "hasCode": "false"})
 
     def test_forbidden_component_rejects(self):
-        elements = [
-            inspector.AxmlElement("manifest", ()),
-            inspector.AxmlElement("application", (("hasCode", "false"),)),
-            inspector.AxmlElement("uses-permission", ()),
-        ]
-        with self.assertRaises(inspector.Rejected):
-            inspector.check_manifest_elements(elements, {"version": "1.0.0"})
+        for tag in (
+            "uses-permission", "uses-permission-sdk-23", "uses-permission-sdk-m",
+            "activity", "activity-alias", "service", "receiver", "provider", "uses-library",
+        ):
+            with self.subTest(tag=tag):
+                elements = manifest_elements(self.manifest)
+                forbidden = inspector.AxmlElement(tag, ())
+                if tag.startswith("uses-permission"):
+                    elements.insert(1, forbidden)
+                else:
+                    elements.append(forbidden)
+                with self.assertRaisesRegex(inspector.Rejected, "a forbidden " + tag + " element"):
+                    inspector.check_manifest_elements(inspector.parse_axml(binary_manifest(elements)), {"version": "1.0.0"})
 
 
 if __name__ == "__main__":

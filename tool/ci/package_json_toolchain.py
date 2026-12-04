@@ -45,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import struct
 import sys
 import zlib
@@ -478,6 +479,7 @@ class ZipEntry:
     size: int
     header: int
     data: int
+    crc32: int
 
 
 def read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
@@ -511,30 +513,58 @@ def _read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
             position + 46 <= len(data) and data[position : position + 4] == ZIP_CENTRAL,
             "the ZIP central directory is truncated",
         )
-        (
-            method,
-            compressed,
-            uncompressed,
-            name_length,
-            extra_length,
-            comment_length,
-            local_offset,
-        ) = struct.unpack_from("<H8xIIIHHH8xI", data, position + 10)
+        # ZIP32 central header: flags +8, method +10, CRC +16, sizes
+        # +20/+24, variable-field lengths +28/+30/+32, local offset +42.
+        flags, method = struct.unpack_from("<HH", data, position + 8)
+        crc32, compressed, uncompressed = struct.unpack_from("<III", data, position + 16)
+        name_length, extra_length, comment_length = struct.unpack_from("<HHH", data, position + 28)
+        external_attributes, local_offset = struct.unpack_from("<II", data, position + 38)
+        require(not flags & (1 | 0x40 | 0x2000), "an encrypted ZIP member is not permitted")
+        require(uncompressed <= MAX_ZIP_MEMBER_BYTES, "a ZIP member exceeds its byte limit")
         end = position + 46 + name_length + extra_length + comment_length
-        require(end <= len(data), "a ZIP member header overruns the file")
+        require(end <= offset + size, "a ZIP member header overruns the central directory")
         raw = data[position + 46 : position + 46 + name_length]
         try:
             name = raw.decode("utf-8")
         except UnicodeDecodeError as error:
             raise Rejected("a ZIP member name is not valid UTF-8") from error
         require(name not in entries, "the APK repeats a ZIP member name")
+        file_type = stat.S_IFMT(external_attributes >> 16)
         require(
-            local_offset + 30 <= len(data) and data[local_offset : local_offset + 4] == ZIP_LOCAL,
+            file_type in (0, stat.S_IFDIR if name.endswith("/") else stat.S_IFREG)
+            and not external_attributes & 0x400,
+            "a ZIP member is a link or special file",
+        )
+        require(
+            local_offset + 30 <= offset and data[local_offset : local_offset + 4] == ZIP_LOCAL,
             "a ZIP local header is missing",
         )
+        # ZIP32 local header: flags +6, method +8, CRC +14, sizes
+        # +18/+22, name/extra lengths +26/+28. Bit 3 permits a descriptor.
+        local_flags, local_method = struct.unpack_from("<HH", data, local_offset + 6)
+        local_crc, local_compressed, local_size = struct.unpack_from("<III", data, local_offset + 14)
         local_name, local_extra = struct.unpack_from("<HH", data, local_offset + 26)
         data_offset = local_offset + 30 + local_name + local_extra
-        require(data_offset + compressed <= len(data), "a ZIP member overruns the file")
+        require(data_offset + compressed <= offset, "a ZIP member overruns its local data area")
+        require(
+            data[local_offset + 30 : local_offset + 30 + local_name] == raw,
+            "a ZIP local and central member name differ",
+        )
+        require(
+            (local_flags, local_method) == (flags, method),
+            "a ZIP local and central flags or method differ",
+        )
+        if flags & 8:
+            require(
+                local_crc in (0, crc32) and local_compressed in (0, compressed)
+                and local_size in (0, uncompressed),
+                "a ZIP local descriptor size or CRC differs",
+            )
+        else:
+            require(
+                (local_crc, local_compressed, local_size) == (crc32, compressed, uncompressed),
+                "a ZIP local and central size or CRC differ",
+            )
         entries[name] = ZipEntry(
             name=name,
             method=method,
@@ -542,6 +572,7 @@ def _read_zip(data: bytes, limit_members: int = 200_000) -> dict[str, ZipEntry]:
             size=uncompressed,
             header=local_offset,
             data=data_offset,
+            crc32=crc32,
         )
         position = end
     require(position == offset + size, "the ZIP central directory size is inconsistent")
@@ -569,16 +600,24 @@ def extract_member(data: bytes, entry: ZipEntry) -> bytes:
 
 
 def _extract_member(data: bytes, entry: ZipEntry) -> bytes:
+    require(entry.size <= MAX_ZIP_MEMBER_BYTES, "a ZIP member exceeds its byte limit")
     raw = data[entry.data : entry.data + entry.compressed_size]
     if entry.method == 0:
         require(len(raw) == entry.size, "a stored ZIP member has an inconsistent size")
-        return raw
-    require(entry.method == 8, "a ZIP member uses an unsupported compression method")
-    try:
-        value = zlib.decompressobj(-15).decompress(raw, entry.size + 1)
-    except zlib.error as error:
-        raise Rejected("a ZIP member cannot be decompressed") from error
-    require(len(value) == entry.size, "a deflated ZIP member has an inconsistent size")
+        value = raw
+    else:
+        require(entry.method == 8, "a ZIP member uses an unsupported compression method")
+        inflater = zlib.decompressobj(-15)
+        try:
+            value = inflater.decompress(raw, entry.size + 1)
+        except zlib.error as error:
+            raise Rejected("a ZIP member cannot be decompressed") from error
+        require(len(value) == entry.size, "a deflated ZIP member has an inconsistent size")
+        require(
+            inflater.eof and not inflater.unused_data and not inflater.unconsumed_tail,
+            "a deflated ZIP member has an incomplete or trailing stream",
+        )
+    require(zlib.crc32(value) == entry.crc32, "a ZIP member CRC differs from its payload")
     return value
 
 
@@ -692,14 +731,20 @@ def _parse_start_element(data: bytes, body: int, strings: list[str]) -> AxmlElem
     for index in range(attribute_count):
         offset = body + attribute_start + index * attribute_size
         require(offset + 20 <= len(data), "a manifest attribute is truncated")
-        _ns, attr_name, raw_value, _value_type, typed = struct.unpack_from("<IIIHB", data, offset)
-        value_data = struct.unpack_from("<I", data, offset + 16)[0]
+        _ns, attr_name, raw_value = struct.unpack_from("<III", data, offset)
+        value_size, reserved, value_type, value_data = struct.unpack_from("<HBBI", data, offset + 12)
+        require(value_size == 8 and reserved == 0, "a manifest typed value is malformed")
         name_text = _string_at(strings, attr_name, "an attribute name")
-        if raw_value == NO_INDEX:
-            require(value_data == 0, "a manifest attribute value is not representable")
-            value = "0"
-        else:
+        if value_type == TYPE_STRING:
+            value = _string_at(strings, value_data, "an attribute value")
+        elif value_type == TYPE_INT_BOOLEAN:
+            value = "true" if value_data else "false"
+        elif value_type in (TYPE_INT_DEC, TYPE_INT_HEX):
+            value = str(value_data)
+        elif raw_value != NO_INDEX:
             value = _string_at(strings, raw_value, "an attribute value")
+        else:
+            raise Rejected("a manifest attribute value is not representable")
         attributes.append((name_text, value))
     return AxmlElement(tag=tag, attributes=tuple(attributes))
 
@@ -1405,10 +1450,9 @@ def check_manifest_elements(elements: list[AxmlElement], expected: dict) -> dict
     applications = [element for element in elements if element.tag == "application"]
     require(len(applications) == 1, "the merged manifest has no single application element")
     application = applications[0]
-    require(application.get("label") is None, "the extension declares an application label")
     require(
-        application.get("hasCode") in (None, "false"),
-        "the extension declares application code",
+        application.get("hasCode") == "false",
+        "the extension must explicitly declare hasCode=false",
     )
 
     join = [element for element in elements if element.tag in ("action", "category", "data")]
