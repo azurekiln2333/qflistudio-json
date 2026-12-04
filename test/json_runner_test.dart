@@ -524,6 +524,7 @@ void main() {
       final file = await write('data.json', '{}');
       final reply = Completer<Object?>();
       final stopReply = Completer<Object?>();
+      final started = Completer<void>();
       final cancelling = Completer<void>();
       final calls = <MethodCall>[];
       messenger.setMockMethodCallHandler(channel, (call) {
@@ -532,12 +533,16 @@ void main() {
           cancelling.complete();
           return stopReply.future;
         }
+        started.complete();
         return reply.future;
       });
       final result = (await runner().run(
         projectPath: project.path,
         entryFile: file.path,
       ))!;
+      // Run returns a cancellable route before attaching a backend. Exercise
+      // shared cleanup only after the worker receives the execute request.
+      await started.future;
       var exited = false;
       var stopped = false;
       unawaited(result.exitCode.then((_) => exited = true));
@@ -550,10 +555,13 @@ void main() {
       expect(calls.map((call) => call.method), ['execute', 'cancel']);
       expect(calls[1].arguments['id'], calls[0].arguments['id']);
 
+      reply.complete(valid('{"late":true}'));
+      await Future<void>.delayed(Duration.zero);
+      expect(exited, isFalse);
+      expect(stopped, isFalse);
       stopReply.complete({'confirmedStop': true, 'reason': 'cancelled'});
       await cancel;
       expect(await result.exitCode, 130);
-      reply.complete(valid('{"late":true}'));
       expect(await result.stdout.toList(), isEmpty);
       expect(await result.stderr.toList(), isEmpty);
       expect(await file.readAsString(), '{}');
@@ -562,16 +570,21 @@ void main() {
     test('Run does not report unconfirmed cleanup as successful cancel', () async {
       final file = await write('data.json', '{}');
       final reply = Completer<Object?>();
+      final started = Completer<void>();
+      final calls = <MethodCall>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call);
         if (call.method == 'cancel') {
           return {'confirmedStop': false, 'reason': 'stop_unconfirmed'};
         }
+        started.complete();
         return reply.future;
       });
       final result = (await runner().run(
         projectPath: project.path,
         entryFile: file.path,
       ))!;
+      await started.future;
       await expectLater(
         result.cancel!(),
         throwsA(isA<JsonSharedException>().having(
@@ -580,10 +593,13 @@ void main() {
           'stop_unconfirmed',
         )),
       );
+      expect(calls.map((call) => call.method), ['execute', 'cancel']);
+      expect(calls[1].arguments['id'], calls[0].arguments['id']);
       expect(await result.exitCode, 1);
       reply.complete(valid('{"late":true}'));
       expect(await result.stdout.toList(), isEmpty);
       expect(await result.stderr.toList(), isEmpty);
+      expect(await file.readAsString(), '{}');
     });
 
     test('terminal check and format use shared actions and preserve output', () async {
