@@ -175,7 +175,7 @@ def stage_root(root: Path, *, extra_native: int = 0, broken_worker: bool = False
             "archives": [],
             "files": sorted(
                 [*worker, *(row for entry in abis for row in entry["data"])],
-                key=lambda row: (row["path"], row["abi"]),
+                key=lambda row: (row["path"], row.get("abi", "")),
             ),
             "links": [],
         },
