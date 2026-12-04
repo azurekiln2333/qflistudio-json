@@ -149,15 +149,28 @@ Future<void> _load(
   bool readOnly = false,
   bool mutateFactoryBytes = false,
   Future<String?> Function(String)? save,
-  void Function(Zone, Duration)? onFormatTimerCreated,
+  void Function(Zone, Duration, Timer)? onFormatTimerCreated,
+  void Function(Duration)? onFormatTimerFired,
+  void Function(JsonOperationTask)? onFormatTaskCreated,
 }) async {
-  // Widget callbacks can run in the binding zone. Keep task timers in the
-  // caller's fake-clock zone and delegate their real creation unchanged.
+  // Retain the existing task zone. Observe the registered timer without
+  // changing its deadline or invoking its callback from the test body.
   final formatTaskZone = Zone.current.fork(
     specification: ZoneSpecification(
       createTimer: (self, parent, zone, duration, callback) {
-        onFormatTimerCreated?.call(zone, duration);
-        return parent.createTimer(zone, duration, callback);
+        final onFired = onFormatTimerFired;
+        final timer = parent.createTimer(
+          zone,
+          duration,
+          onFired == null
+              ? callback
+              : () {
+                  onFired(duration);
+                  callback();
+                },
+        );
+        onFormatTimerCreated?.call(zone, duration, timer);
+        return timer;
       },
     ),
   );
@@ -190,14 +203,16 @@ Future<void> _load(
         ),
         sharedValidationTaskFactory: (bytes) =>
             start(JsonToolchainAction.validate, bytes),
-        formatTaskFactory: (source) => formatTaskZone.run(
-          () => JsonOperationTask.withSharedFormatTaskFactory(
+        formatTaskFactory: (source) => formatTaskZone.run(() {
+          final task = JsonOperationTask.withSharedFormatTaskFactory(
             JsonOperation.format,
             source,
             sharedFormatTaskFactory: (bytes, timeout) =>
                 start(JsonToolchainAction.format, bytes, timeout),
-          ),
-        ),
+          );
+          onFormatTaskCreated?.call(task);
+          return task;
+        }),
       ),
     ),
   );
@@ -560,11 +575,29 @@ void main() {
     tester,
   ) async {
     final testZone = Zone.current;
-    final formatTimers = <(Zone, Duration)>[];
+    final clock = tester.binding.clock;
+    final formatTimers = <(Zone, Duration, Timer, DateTime)>[];
+    final deadlineFiredAt = <DateTime>[];
+    var formatResultSettled = false;
+    Object? formatResultError;
     await _load(
       tester,
-      onFormatTimerCreated: (zone, duration) =>
-          formatTimers.add((zone, duration)),
+      onFormatTimerCreated: (zone, duration, timer) =>
+          formatTimers.add((zone, duration, timer, clock.now())),
+      onFormatTimerFired: (duration) {
+        if (duration == const Duration(seconds: 5)) {
+          deadlineFiredAt.add(clock.now());
+        }
+      },
+      onFormatTaskCreated: (task) {
+        unawaited(task.result.then<void>(
+          (_) => formatResultSettled = true,
+          onError: (Object error, StackTrace stack) {
+            formatResultSettled = true;
+            formatResultError = error;
+          },
+        ));
+      },
     );
     final validate = _button(tester, '校验').onPressed!;
     final format = _button(tester, '格式化').onPressed!;
@@ -575,17 +608,54 @@ void main() {
         .toList();
     expect(deadlineTimers, hasLength(1));
     expect(deadlineTimers.single.$1.parent, same(testZone));
+    final deadlineTimer = deadlineTimers.single.$3;
+    final deadlineCreatedAt = deadlineTimers.single.$4;
     final session = host.sessions.single;
+    String timeoutState() =>
+        'bindingCreatedAt=${deadlineCreatedAt.toIso8601String()}, '
+        'bindingNow=${clock.now().toIso8601String()}, '
+        'bindingElapsedUs=${clock.now().difference(deadlineCreatedAt).inMicroseconds}, '
+        'callbackFires=${deadlineFiredAt.length}, '
+        'callbackFiredAt=${deadlineFiredAt.map((time) => time.toIso8601String()).toList()}, '
+        'timerType=${deadlineTimer.runtimeType}, '
+        'timerActive=${deadlineTimer.isActive}, timerTick=${deadlineTimer.tick}, '
+        'resultSettled=$formatResultSettled, resultError=$formatResultError, '
+        'executeSettled=${session.execution.isCompleted}, '
+        'cancelReplySettled=${session.cancellation.isCompleted}, '
+        'calls=${host.calls.map((call) => call.method).toList()}';
     expect(session.request['timeoutMs'], 5000);
+    expect(session.execution.isCompleted, isFalse);
+    expect(session.cancellation.isCompleted, isFalse);
+    expect(formatResultSettled, isFalse, reason: timeoutState());
+    expect(deadlineTimer.isActive, isTrue, reason: timeoutState());
+    expect(deadlineTimer.tick, 0, reason: timeoutState());
+    expect(deadlineFiredAt, isEmpty, reason: timeoutState());
     await tester.pump(const Duration(milliseconds: 4999));
+    expect(
+      clock.now().difference(deadlineCreatedAt),
+      const Duration(milliseconds: 4999),
+      reason: timeoutState(),
+    );
     expect(session.cancelCount, 0);
+    expect(formatResultSettled, isFalse, reason: timeoutState());
+    expect(deadlineTimer.isActive, isTrue, reason: timeoutState());
+    expect(deadlineTimer.tick, 0, reason: timeoutState());
+    expect(deadlineFiredAt, isEmpty, reason: timeoutState());
     _expectBusy(tester, true);
     await tester.pump(const Duration(milliseconds: 1));
+    expect(
+      clock.now().difference(deadlineCreatedAt),
+      const Duration(seconds: 5),
+      reason: timeoutState(),
+    );
+    expect(deadlineFiredAt, hasLength(1), reason: timeoutState());
+    expect(deadlineTimer.tick, 1, reason: timeoutState());
+    expect(deadlineTimer.isActive, isFalse, reason: timeoutState());
     // Drain channel delivery at the deadline without granting more fake time.
     await _until(
       tester,
       () => session.cancelCount == 1,
-      'the deadline cancellation channel request',
+      'the deadline cancellation channel request (${timeoutState()})',
       pumpDuration: Duration.zero,
     );
     expect(session.cancelCount, 1);
