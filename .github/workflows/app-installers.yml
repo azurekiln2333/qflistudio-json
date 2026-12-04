@@ -299,6 +299,19 @@ jobs:
           flutter-commit: ${{ env.OHOS_FLUTTER_COMMIT }}
           flutter-mode: ohos
           core-ref: ${{ env.CORE_REF }}
+      - name: Synchronize and verify the pinned Core receiver source
+        working-directory: qflistudio
+        shell: bash
+        run: |
+          set -euo pipefail
+          core=../qflistudio-core
+          ets=ohos/entry/src/main/ets
+          receiver="$ets/interop/shared/core"
+          sync_args=(--core-root "$core" --core-ref "$CORE_REF" --consumer-root "$ets")
+          python "$core/tool/interop/sync_ohos_receiver.py" --sync "${sync_args[@]}"
+          python "$core/tool/interop/sync_ohos_receiver.py" --check "${sync_args[@]}"
+          expected=075d71ab737c731414a804c094583484210efeb0ddd045df2e9f045a68c497de
+          printf '%s  %s\n' "$expected" "$receiver/CORE-SOURCE-MANIFEST.json" | sha256sum --check
       - name: Verify exact-pin OHOS native inputs
         working-directory: qflistudio
         shell: bash
@@ -356,6 +369,8 @@ jobs:
             qflistudio/build/ci-intermediates/flutter/
             ${{ runner.temp }}/ohos-package/flutter-build.log
             ${{ runner.temp }}/ohos-package/build-facts.json
+            qflistudio/ohos/entry/src/main/ets/interop/shared/core/CORE-SOURCE-MANIFEST.json
+            qflistudio/ohos/entry/src/main/ets/interop/shared/core/CORE-SOURCE.sha256
           retention-days: 3
           if-no-files-found: warn
       - name: OHOS native and toolchain diagnostics (3 days)
