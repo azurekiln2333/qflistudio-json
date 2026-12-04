@@ -5,7 +5,9 @@ on:
     branches: [main]
     paths:
       - .github/workflows/json-toolchain-runtime.yml
+      - .github/actions/app-setup/**
       - tool/ci/prepare_json_runtime.py
+      - tool/ci/record_runtime_staging.py
       - tool/ci/test_json_runtime.py
       - tool/ci/test_json_driver.py
       - tool/ci/compare_json_toolchain_payloads.py
@@ -13,21 +15,29 @@ on:
       - tool/ci/package_json_toolchain.py
       - tool/ci/generate_json_toolchain_manifest.py
       - tool/ci/test_json_toolchain_manifest.py
+      - tool/ci/native_dependencies.py
+      - tool/ci/native-contract.json
+      - tool/ci/native-contract.schema.json
+      - tool/ci/dependency_guard.py
+      - tool/ci/locks/**
+      - tool/ci/run_logged.py
+      - tool/ci/setup_flutter.sh
       - .trellis/tasks/12-02-cross-app-toolchains/research/capability-canonical-vectors.json
-      - toolchain/android-runtime/runtime.lock.json
-      - toolchain/json_worker.dart
-      - lib/json/json_workbench.dart
-      - lib/json/json_toolchain_adapter.dart
-      - toolchain/android-runtime/**
-      - toolchain/capabilities.json
-      - android/toolchain/**
-      - android/app/src/main/kotlin/com/example/qflistudio/c/**
-      - android/app/src/test/**
+      - toolchain/**
+      - android/**
+      - lib/**
+      - assets/**
+      - pubspec.yaml
+      - pubspec.lock
+      - pubspec_overrides.yaml
+      - tool/ci/ohos_packages.py
   push:
     branches: [main]
     paths:
       - .github/workflows/json-toolchain-runtime.yml
+      - .github/actions/app-setup/**
       - tool/ci/prepare_json_runtime.py
+      - tool/ci/record_runtime_staging.py
       - tool/ci/test_json_runtime.py
       - tool/ci/test_json_driver.py
       - tool/ci/compare_json_toolchain_payloads.py
@@ -35,15 +45,22 @@ on:
       - tool/ci/package_json_toolchain.py
       - tool/ci/generate_json_toolchain_manifest.py
       - tool/ci/test_json_toolchain_manifest.py
+      - tool/ci/native_dependencies.py
+      - tool/ci/native-contract.json
+      - tool/ci/native-contract.schema.json
+      - tool/ci/dependency_guard.py
+      - tool/ci/locks/**
+      - tool/ci/run_logged.py
+      - tool/ci/setup_flutter.sh
       - .trellis/tasks/12-02-cross-app-toolchains/research/capability-canonical-vectors.json
-      - toolchain/android-runtime/runtime.lock.json
-      - toolchain/json_worker.dart
-      - lib/json/json_workbench.dart
-      - lib/json/json_toolchain_adapter.dart
-      - toolchain/capabilities.json
-      - android/toolchain/**
-      - android/app/src/main/kotlin/com/example/qflistudio/c/**
-      - android/app/src/test/**
+      - toolchain/**
+      - android/**
+      - lib/**
+      - assets/**
+      - pubspec.yaml
+      - pubspec.lock
+      - pubspec_overrides.yaml
+      - tool/ci/ohos_packages.py
   workflow_dispatch:
 
 permissions:
@@ -143,7 +160,7 @@ jobs:
 
   stage-runtime:
     name: Stage locked runtime and worker for both ABIs
-    needs: [producer-tests, manifest-tests]
+    needs: [producer-tests, driver-tests, manifest-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -162,6 +179,8 @@ jobs:
           export ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root"
           "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" \
             'platforms;android-29' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           echo "$sdk_root/cmake/3.22.1/bin" >> "$GITHUB_PATH"
@@ -251,16 +270,22 @@ jobs:
           retention-days: 14
           if-no-files-found: error
 
+  # Internal package comparison only. No candidate/promotion, runtime-build
+  # receipt, Next-UID execution, production signing or availability claim.
   package-evidence:
     name: Build product and extension from one staged runtime
-    needs: stage-runtime
+    needs: [stage-runtime, driver-tests]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: qflistudio
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          path: qflistudio
           persist-credentials: false
-      - uses: ./.github/actions/app-setup
+      - uses: ./qflistudio/.github/actions/app-setup
         with:
           flutter-version: 3.50.0
           flutter-commit: ab2912035e160d9cad6306df307576da6128ebdb
@@ -277,10 +302,36 @@ jobs:
           export ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root"
           "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" \
             'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
           echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
-          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+      - name: Provision pinned Gradle on the hosted runner
+        uses: gradle/actions/setup-gradle@017a9effdb900e5b5b2fddfb590a105619dca3c3 # v4.4.2
+        with:
+          gradle-version: '9.3.1'
+          cache-disabled: true
+          dependency-graph: disabled
+      - name: Prepare product wrapper and Flutter SDK properties
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -d "$QFLI_FLUTTER_ROOT/packages/flutter_tools/gradle"
+          printf 'sdk.dir=%s\nflutter.sdk=%s\n' \
+            "$ANDROID_SDK_ROOT" "$QFLI_FLUTTER_ROOT" > android/local.properties
+          # Generate only the ignored launcher/JAR files in a minimal temporary
+          # root, without evaluating the product or changing its wrapper pin.
+          wrapper_root="$RUNNER_TEMP/json-gradle-wrapper"
+          mkdir -p "$wrapper_root"
+          printf 'rootProject.name = "json-wrapper-bootstrap"\n' > "$wrapper_root/settings.gradle.kts"
+          gradle --no-daemon --project-dir "$wrapper_root" wrapper \
+            --gradle-version 9.3.1 --distribution-type all
+          grep -Fx 'distributionUrl=https\://services.gradle.org/distributions/gradle-9.3.1-all.zip' \
+            android/gradle/wrapper/gradle-wrapper.properties
+          install -m 0755 "$wrapper_root/gradlew" android/gradlew
+          install -m 0644 "$wrapper_root/gradlew.bat" android/gradlew.bat
+          install -m 0644 "$wrapper_root/gradle/wrapper/gradle-wrapper.jar" android/gradle/wrapper/gradle-wrapper.jar
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           name: json-runtime-staged-${{ github.run_id }}-${{ github.run_attempt }}
@@ -291,24 +342,34 @@ jobs:
           set -euo pipefail
           cd "$RUNNER_TEMP/json-runtime"
           sha256sum --check SHA256SUMS
-      - name: Run Android host unit tests
-        working-directory: android
+      - name: Prepare exact-pin product Android native inputs
         shell: bash
-        run: gradle --no-daemon :app:testDebugUnitTest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py native-prepare -- \
+            python tool/ci/native_dependencies.py --target android --phase prepare
+      - name: Run Android host unit tests
+        working-directory: qflistudio/android
+        shell: bash
+        run: ./gradlew --no-daemon :app:testDebugUnitTest
       - name: Build standalone extension APK from the staged runtime
         shell: bash
         run: |
           set -euo pipefail
           gradle --no-daemon --project-dir android/toolchain \
             -PruntimeRoot="$RUNNER_TEMP/json-runtime" \
-            -PjsonToolchainVersion=0.0.0-source-claim \
+            -PjsonToolchainVersion="$QFLI_TOOLCHAIN_VERSION" \
             -PjsonToolchainVersionCode=1 \
             :extension:assembleRelease
       - name: Build product APK with the same staged runtime
         shell: bash
+        env:
+          ORG_GRADLE_PROJECT_jsonSharedWorker: 'true'
+          ORG_GRADLE_PROJECT_runtimeRoot: ${{ runner.temp }}/json-runtime
         run: |
           set -euo pipefail
-          export GRADLE_OPTS="-PjsonSharedWorker=true -PruntimeRoot=$RUNNER_TEMP/json-runtime ${GRADLE_OPTS:-}"
           flutter build apk --release --no-pub --target-platform android-arm64,android-x64
       - name: Inspect extension package and compare controlled bytes
         shell: bash
@@ -316,12 +377,15 @@ jobs:
           GITHUB_ACTIONS: 'true'
         run: |
           set -euo pipefail
-          extension="android/toolchain/extension/build/outputs/apk/release/qfli-toolchain-json-0.0.0-source-claim-android-arm64-x64.apk"
-          product="android/app/build/outputs/apk/release/app-release.apk"
+          # Builds must not mutate or replace their common staged input.
+          (cd "$RUNNER_TEMP/json-runtime" && sha256sum --check SHA256SUMS)
+          extension="android/toolchain/extension/build/outputs/apk/release/qfli-toolchain-json-${QFLI_TOOLCHAIN_VERSION}-android-arm64-x64.apk"
+          product="build/app/outputs/flutter-apk/app-release.apk"
+          test -f "$extension" && test -f "$product"
           python tool/ci/run_logged.py package-evidence -- \
-          python tool/ci/package_json_toolchain.py --apk "$extension" \
+            python tool/ci/package_json_toolchain.py --apk "$extension" \
               --runtime-root "$RUNNER_TEMP/json-runtime" \
-              --expected-version 0.0.0-source-claim --expected-long-version-code 1 \
+              --expected-version "$QFLI_TOOLCHAIN_VERSION" --expected-long-version-code 1 \
               --signing-state debug \
               --report "$RUNNER_TEMP/json-extension-package-report.json"
           python tool/ci/run_logged.py payload-comparison -- \
