@@ -89,7 +89,7 @@ def elf(machine=183, kind="pie", alignment=16384, needed=(b"libc.so",), textrel=
     blob[6] = 1
     struct.pack_into("<HHI", blob, 16, 3, machine, 1)
     struct.pack_into("<QQQ", blob, 24, 0x1000, phoff, 0)
-    struct.pack_into("<IHHHHHH", blob, 48, 64, 56, 3, 64, 0, 0)
+    struct.pack_into("<IHHHHHH", blob, 48, 0, 64, 56, 3, 64, 0, 0)
     blob.extend(body)
     struct.pack_into("<Q", blob, 32, phoff)
     struct.pack_into("<H", blob, 56, 3)
@@ -289,8 +289,13 @@ class CapabilityDocumentTests(unittest.TestCase):
 
     def test_ohos_may_not_mirror_android(self):
         document = generator.build_capabilities()
-        document["platforms"]["ohos"] = document["platforms"]["android"]
-        with self.assertRaises(inspector.Rejected):
+        ohos = document["platforms"]["ohos"]
+        self.assertEqual(ohos["delivery"], "none")
+        self.assertEqual(ohos["actions"], [])
+        ohos["actions"] = json.loads(json.dumps(document["platforms"]["android"]["actions"]))
+        with self.assertRaisesRegex(
+            inspector.Rejected, "capability ohos profile declares actions but no delivery"
+        ):
             inspector.validate_capabilities(document)
 
     def test_analyze_requires_analysis_level(self):
