@@ -32,10 +32,18 @@ JSON retains its existing locks and SDK identities for hosted enforcement.
 The dormant legacy patcher remains dormant. Do not chain it with Core's
 `prepare_flutter_core.py`.
 
-The pin update does not wire the new APIs by itself. Remaining consumers are
-the canonical capability producer, captured-content product formatter,
-common JSON tool override and authenticated OHOS receiver. Core producer
-output and its 64-byte lowercase hexadecimal digest have no terminal LF.
+The pin update does not wire the new APIs by itself. Commit `8b10b15`
+wires the canonical capability producer. The captured-content product
+formatter, common JSON tool override and authenticated OHOS receiver remain
+pending. Core producer output and its 64-byte lowercase hexadecimal digest
+have no terminal LF.
+
+Core later archived the receipt in docs-only commit
+`d45a0415cc66f6a1a6b455c81235efbbeb464103`, path
+`.trellis/tasks/archive/2026-12/12-03-cross-app-toolchains/research/accepted-merge-receipt.md`,
+blob `5da314cd7c215c78ec9eb5e05e557833b28ea54f`. The lead resolved and read
+this exact object. The accepted implementation remains `97cad7ed`; the archive
+commit and its documentation CI do not replace implementation acceptance.
 
 ## Exact JSON cloud observations
 
@@ -46,10 +54,22 @@ output and its 64-byte lowercase hexadecimal digest have no terminal LF.
 | `1895bea2ddae6f5039196043a17f44fd496e82a3` | Runtime `47300554798`: native driver `144930731986`, manifest/canonical/comparator `144930732375` and runtime producer `144930732474` succeeded. Stage job `144931378370` built both Android driver ABIs and acquired locked inputs, then failed during runtime staging. Package evidence did not run. |
 | `1895bea2ddae6f5039196043a17f44fd496e82a3` | Installers `47300554592`: Python checks passed. Flutter analyzer reported 24 nonfatal infos. Flutter tests reported 275 passes and three document-page failures. Platform packaging remained blocked. |
 
-The three widget failures are deadline cleanup/HOLD, independent structure
-navigation/key sort, and read-only validation. Their source owner is correcting
-the exact hosted failures. No local test, analyzer, lint, build or artifact
-download was used for these integration changes.
+At `43d266be44e049074d2fa8cf8fcf748c7e803131`, installers run `47308025123`
+reported 277 passes and one document deadline cleanup/HOLD failure. The
+structure-navigation and read-only fixtures passed after `0baa579`.
+The timer-zone fixture change `fb233de0a4429e36cdd8a90f761ce6ef175396b8`
+did not resolve the remaining deadline failure: run `47313980407`, verify
+job `144977613816`, still timed out waiting for the cancellation channel
+request. Its zone-parent assertions passed. The previous zone explanation is
+therefore insufficient; callback execution and the cancellation chain need
+separate evidence. No local validation was used.
+
+At `8b10b15abad4b20812942b12174bfb0367a94134`, runtime run `47315519145`
+passed driver job `144981422513`, runtime producer job `144981423108`, and
+manifest/canonical/comparator job `144981422935`. The latter invokes the real
+accepted Core producer and check mode. Stage job `144981907110` failed, and
+package evidence remained skipped. Installers run `47315519197` also failed;
+no complete exact-head or platform-package acceptance is claimed.
 
 ## Committed repairs and pending review
 
@@ -72,10 +92,29 @@ output is under `extension/build/outputs/qfli-toolchain/release/` with the
 frozen universal filename. Hosted AGP compilation and actual package inspection
 are still pending because runtime staging has not succeeded.
 
-Source review identified a follow-up ZIP32 descriptor gap: bit-3 local-header
-placeholders alone do not validate trailing descriptor CRC, sizes or overlap.
-That bounded follow-up remains separately owned, together with focused AXML
-typed-value tests. It is not covered by the green predecessor job.
+Commit `43d266b` closes the ZIP32 descriptor gap with complete CRC/size and
+overlap checks, including signed and unsigned descriptors and a CRC equal to
+the optional signature. Its focused AXML and descriptor regressions passed
+in the later manifest job above.
+
+Commit `8b10b15` requires the original Core canonical capability file and its
+exact 64-byte lowercase digest. The generator checks the original bytes,
+independent canonicalization and source agreement before copying them. Missing
+or invalid Core files never select a Python production fallback. The workflow
+transfers the pair under a run/attempt-specific artifact name, keeps it outside
+APK assets, covers it in the final staging receipt and checksums, and performs
+Core check-only verification before package builds. The three-file source
+handoff passed an independent review by P2 before the lead committed it.
+
+Commit `e35f262a6e58f4b87ca6eca1871fc6317bef92d7` adds bounded relative ELF
+diagnostics without changing acceptance. Runtime run `47313400285` identifies
+the rejected member as `arm64-v8a` SDK `bin/dart`, with `eType=3`, interpreter
+`/system/bin/linker64`, and `df1Pie=false`. Run `47315519145` repeats that
+observation. Upstream Termux producer run `36575536133`, job `109430068747`,
+logs the cleaner replacing flags `134217729` with `1` for `bin/dart` and
+`bin/dartvm`, removing `DF_1_PIE`. This explains the input mismatch but does
+not authorize weakening the classifier, modifying acquired bytes or claiming
+an accepted runtime build. A source-build route is under review.
 
 ## Product support-range conflict
 
@@ -90,6 +129,20 @@ An explicit legacy-product scope decision or reviewed runtime coverage for
 the existing support range is required. Do not remove existing ABIs or actions,
 silently use the editor parser for a failed shared operation, or infer coverage
 of distributed split APKs/AAB from a separate universal comparison.
+
+The lead read and acknowledged Next proposal
+`a5d582cb9934c854889e1ece2864e917d238c017`,
+`research/json-product-support-amendment-proposal.md`, blob
+`aab7a9bd7db406686f4e5562be9a090ced1ac81f`, and its independent review blob
+`5e3c4ba22ec0896712be1103076ab5db35e7e76d`. The proposal bounds legacy
+product execution to API 24-28 or an actual 32-bit ARMv7 process. Supported
+API-29+ ARM64/x86_64 processes remain on the shared path, without retries
+through the local parser. It retains ordinary split/AAB evidence and each
+surface's existing input/output limits. In particular, 2 Mi UTF-16 text is
+not interchangeable with the current adapter's 2 MiB UTF-8 admission. The
+proposal does not resolve that implementation gap or change cross-app limits.
+It is not adopted: A5 remains authoritative until Next publishes the exact
+amended design, implementation and freeze receipt.
 
 ## Still-open external gates
 
