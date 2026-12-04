@@ -940,8 +940,8 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
                 if ("stdinPolicy" in descriptor) requireHost(descriptor["stdinPolicy"] in setOf(
                     "request-only", "request-preferred-project-input-file-fallback", "project-input-file", "none",
                 ), "manifest_invalid")
-                if ("acceptedExtensions" in descriptor) requireHost(strings(descriptor["acceptedExtensions"], 1, 16).all {
-                    Regex("^\\.[a-z0-9][a-z0-9._-]{0,15}$").matches(it)
+                if ("acceptedExtensions" in descriptor) requireHost(strings(descriptor["acceptedExtensions"], 0, MAX_CAPABILITIES).all {
+                    Regex("^\\.[a-z0-9][a-z0-9+_-]*$").matches(it)
                 }, "manifest_invalid")
                 if ("commands" in descriptor) requireHost(strings(descriptor["commands"], 0, 128).all {
                     COMMAND.matches(it) && it in commands

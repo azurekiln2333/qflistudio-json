@@ -728,6 +728,34 @@ class JsonWorkerHostTest {
         }
     }
 
+    @Test fun acceptsCoreCanonicalExtensionSuffixesAndListSizes() {
+        val accepted = listOf(
+            emptyList<String>(),
+            listOf(".a+b"),
+            listOf(".abcdefghijklmnopq"),
+            (0..16).map { ".json$it" },
+        )
+        for (extensions in accepted) {
+            val document = capability()
+            descriptor(document, 1)["acceptedExtensions"] = extensions
+            assertEquals(setOf("diagnostics", "formatted-document"), check(document))
+        }
+    }
+
+    @Test fun rejectsNoncanonicalOrOversizedExtensionDeclarations() {
+        val rejected = listOf(
+            listOf(".a.b"),
+            listOf(".a+b", ".a+b"),
+            listOf(""),
+            listOf(".a" + "b".repeat(16 * 1024)),
+        )
+        for (extensions in rejected) {
+            val document = capability()
+            descriptor(document, 1)["acceptedExtensions"] = extensions
+            expectFailure("manifest_invalid") { check(document) }
+        }
+    }
+
     @Test fun opaqueEnginesFollowDecodedVisibleAsciiGrammar() {
         for (token in listOf("!", "~", "/", "\\", ":", "\"", "../x", "\"".repeat(64))) {
             check(capability().also { descriptor(it)["engine"] = token })
