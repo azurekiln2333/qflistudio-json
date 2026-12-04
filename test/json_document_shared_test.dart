@@ -125,10 +125,11 @@ void _expectBusy(WidgetTester tester, bool busy) {
 Future<void> _until(
   WidgetTester tester,
   bool Function() ready,
-  String description,
-) async {
+  String description, {
+  Duration pumpDuration = const Duration(milliseconds: 20),
+}) async {
   for (var attempt = 0; attempt < 200; attempt++) {
-    await tester.pump(const Duration(milliseconds: 20));
+    await tester.pump(pumpDuration);
     if (ready()) return;
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 10)),
@@ -551,7 +552,18 @@ void main() {
     format();
     await tester.pump();
     final session = host.sessions.single;
-    await tester.pump(const Duration(seconds: 5));
+    expect(session.request['timeoutMs'], 5000);
+    await tester.pump(const Duration(milliseconds: 4999));
+    expect(session.cancelCount, 0);
+    _expectBusy(tester, true);
+    await tester.pump(const Duration(milliseconds: 1));
+    // Drain channel delivery at the deadline without granting more fake time.
+    await _until(
+      tester,
+      () => session.cancelCount == 1,
+      'the deadline cancellation channel request',
+      pumpDuration: Duration.zero,
+    );
     expect(session.cancelCount, 1);
     _expectBusy(tester, true);
     validate();
@@ -568,6 +580,8 @@ void main() {
     expect(_output(tester), isNot(contains('校验通过')));
     session.reply(_valid(formatted: '{\n  "a": 1\n}'));
     await tester.pump();
+    _expectBusy(tester, true);
+    expect(session.cancelCount, 1);
     expect(_source(tester).text, '{"a":1}');
     expect(host.sessions, hasLength(1));
   });
@@ -663,7 +677,12 @@ void main() {
       '/items/0/name',
     );
     await tester.pump();
-    await tester.tap(find.text('/items/0/name'));
+    final nodeTitle = find.descendant(
+      of: find.byType(ListTile),
+      matching: find.text('/items/0/name'),
+    );
+    expect(nodeTitle, findsOneWidget);
+    await tester.tap(nodeTitle);
     await tester.pump();
     expect(controller.selection.textInside(controller.text), '"Ada"');
     final sort = _button(tester, '键排序').onPressed!;
@@ -693,7 +712,11 @@ void main() {
     expect(tester.widget<TextField>(find.byKey(_sourceKey)).readOnly, isTrue);
     expect(_button(tester, '格式化').onPressed, isNull);
     expect(_button(tester, '键排序').onPressed, isNull);
-    expect(tester.widget<IconButton>(find.byTooltip('保存')).onPressed, isNull);
+    final saveButton = find.byWidgetPredicate(
+      (widget) => widget is IconButton && widget.tooltip == '保存',
+    );
+    expect(saveButton, findsOneWidget);
+    expect(tester.widget<IconButton>(saveButton).onPressed, isNull);
     await _showOutput(tester);
     await tester.tap(find.text('校验'));
     await tester.pump();
