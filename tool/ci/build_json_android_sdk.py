@@ -279,6 +279,18 @@ def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: 
             })
     for rows in expected.values():
         rows.sort(key=lambda item: item["package"])
+    if installed != expected:
+        differences = {
+            "missingDirectories": sorted(set(expected) - set(installed))[:8],
+            "extraDirectories": sorted(set(installed) - set(expected))[:8],
+            "changedDirectories": [
+                {"path": path, "expected": expected[path], "installed": installed[path]}
+                for path in sorted(set(expected) & set(installed))
+                if expected[path] != installed[path]
+            ][:8],
+        }
+        print("sdk-build: installed CIPD differences "
+              + json.dumps(differences, sort_keys=True)[:4096], flush=True)
     require(installed == expected, "installed CIPD pins differ from resolved locked dependencies")
     command([str(client), "deployment-check", "-root", str(workspace)], workspace)
     return installed
