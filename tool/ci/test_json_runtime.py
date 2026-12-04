@@ -673,6 +673,17 @@ class SdkCipdIntegrityTests(unittest.TestCase):
                 self.check()
         self.assert_scratch_removed()
 
+    def test_checkout_inside_source_is_rejected_before_scratch_or_subprocess(self):
+        diagnostic = "CIPD integrity checkout must be outside the source checkout"
+        for checkout in (SOURCE, SOURCE / "tool/ci"):
+            with self.subTest(checkout=checkout):
+                with mock.patch.object(sdk_builder.tempfile, "TemporaryDirectory") as scratch:
+                    with redirect_stdout(io.StringIO()), self.assertRaises(sdk_builder.BuildError) as rejected:
+                        sdk_builder.verify_cipd_integrity(self.client, checkout, self.expected)
+                    self.assertEqual(str(rejected.exception), diagnostic)
+                    scratch.assert_not_called()
+                    self.subprocess.assert_not_called()
+
     def test_scratch_cannot_be_under_source_or_sdk_checkout(self):
         original_resolve = Path.resolve
 

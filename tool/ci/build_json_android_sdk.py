@@ -279,6 +279,8 @@ def verify_cipd_integrity(client: Path, workspace: Path, expected: dict) -> None
             "CIPD integrity ensure file exceeds bound")
     checkout = workspace.resolve(strict=True)
     source = Path(__file__).resolve().parents[2]
+    require(not checkout.is_relative_to(source),
+            "CIPD integrity checkout must be outside the source checkout")
     require(not checkout.parent.is_relative_to(source),
             "CIPD integrity scratch must be outside the source checkout")
     # A private sibling of the SDK workspace is neither source nor an exported
