@@ -6,11 +6,14 @@ immutable Termux ``.deb`` inputs named by ``toolchain/android-runtime/
 runtime.lock.json``, verifies size and SHA-256, extracts them with bounded
 archive rules, classifies every ELF by its real program headers, and writes one
 materialized tree that the product APK and the toolchain extension both consume.
+An alternative --compiled-sdk-root accepts the current workflow attempt's
+pre-cleaner SDKs and original build records. Each complete regular-file
+tree is hashed before classification. Both modes use the same native gates.
 An explicit optional driver root supplies both current-run CMake ABI installs
 and their byte-identical notices; no driver is recovered from staged outputs.
 
-Acquisition truth: the VM binaries are an existing upstream Termux build. This
-script never compiles the Dart VM and never claims it did. Downloading,
+For .deb acquisition the VM binaries are an existing upstream Termux build. That
+path never compiles the Dart VM and never claims it did. Downloading,
 hash-verifying and staging locked inputs inside one run and attempt is
 acquisition of preserved binaries. It is not a build, and it does not satisfy
 the ``producer: null`` rule. This script emits no ``producer: null`` field and
@@ -18,7 +21,7 @@ no release record; ``releaseQualified`` stays false and no availability is
 advertised. Amendment 4's preserved-binary proposal is unadopted, so this
 staging grants no capability, packaging right or availability.
 
-No package is downloaded here: the caller passes already-fetched ``.deb`` paths.
+No package is downloaded here: the caller supplies the selected input mode.
 No dependency is resolved, no pub package is installed, and the worker stages as
 plain Dart source with no ``package:`` import.
 """
@@ -29,10 +32,12 @@ import hashlib
 import io
 import json
 import lzma
+import math
 import os
 import posixpath
 import re
 import shutil
+import stat
 import struct
 import sys
 import tarfile
@@ -45,6 +50,7 @@ LOCK_PATH = (
     / "android-runtime"
     / "runtime.lock.json"
 )
+SOURCE_BUILD_LOCK_PATH = LOCK_PATH.with_name("source-build.lock.json")
 ENTERPRISE_REPO = "azurekiln2333/qflistudio-json"
 
 # Frozen materialized ceilings: each selected ABI's native/data plus common
@@ -70,6 +76,33 @@ ANDROID_SYSTEM_LIBS = {
 }
 # Termux packages the SDK under its build prefix; this is the only accepted root.
 TERMUX_SDK_SUFFIX = "data/data/com.termux/files/usr/lib/dart-sdk"
+BUILD_WORKFLOW = ".github/workflows/json-toolchain-runtime.yml"
+BUILD_IMAGE = "ghcr.io/termux/package-builder@sha256:191d41075f60f79c287735433777c94d38a869d652690fef3db7eae20a20c6d2"
+BUILD_CONFIG = "sha256:4e7fdf76aa062f9593f77c382eff9a81f7840e3f8c6dacebc187e5c30cdddf37"
+MAX_BUILD_RECORD_BYTES = 4 * 1024**2
+BUILD_RECORD_KEYS = {
+    "schemaVersion", "repository", "sourceSha", "workflowRef", "runId", "runAttempt", "job", "abi",
+    "sdkRepository", "sdkRevision", "sdkVersion", "treeSha256", "fileCount", "totalBytes", "archive",
+    "builderImage", "inputs", "buildCommand", "gnArgs",
+    "resolvedDependencies", "toolFiles", "hostTools", "installedCipd",
+    "builderConfig", "gnArgsSha256", "buildSeconds", "sourceMethod", "postprocessing", "qualification",
+}
+BUILD_TOOL_PATHS = (
+    "DEPS", "tools/build.py", "tools/gn.py", "tools/sdks/dart-sdk/bin/dart",
+    "buildtools/gn", "buildtools/ninja/ninja",
+    "buildtools/linux-x64/clang/bin/clang", "buildtools/linux-x64/clang/bin/ld.lld",
+    "buildtools/linux-x64/clang/bin/llvm-strip",
+    "third_party/android_tools/ndk/source.properties",
+    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang",
+    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++",
+    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip",
+)
+CIPD_INSTANCE = re.compile(r"(?:[0-9a-f]{40}|[A-Za-z0-9_-]{43,44})\Z")
+PYTHON_BOOTSTRAP = {
+    "kind": "container-system-python", "python": "/usr/bin/python3",
+    "vpythonBypass": "manually managed python not supported by chrome operations",
+    "allowPackageInstall": False,
+}
 
 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_NOTE = 1, 2, 3, 4
 DT_NEEDED, DT_TEXTREL, DT_FLAGS, DT_FLAGS_1, DT_NULL = 1, 22, 30, 0x6FFFFFFB, 0
@@ -729,6 +762,301 @@ def read_abi_inputs(
     return version, entries, alias_for
 
 
+def _no_compiled_links(path: Path) -> Path:
+    path = Path(path)
+    if not path.is_absolute():
+        path = Path.cwd() / path
+    for ancestor in (*reversed(path.parents), path):
+        info = ancestor.lstat()
+        require(
+            not stat.S_ISLNK(info.st_mode)
+            and not getattr(info, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400),
+            "compiled SDK input path contains a link or reparse point",
+        )
+    return Path(os.path.abspath(path))
+
+
+def _file_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _compiled_bytes(path: Path, limit: int) -> bytes:
+    path = _no_compiled_links(path)
+    before = path.lstat()
+    require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, "compiled SDK input is not a single-link regular file")
+    require(0 <= before.st_size <= limit, "compiled SDK input exceeds its size bound")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0))
+    with os.fdopen(descriptor, "rb") as stream:
+        require(_file_identity(os.fstat(stream.fileno())) == _file_identity(before), "compiled SDK input changed while opening")
+        payload = stream.read(before.st_size + 1)
+        require(
+            len(payload) == before.st_size
+            and _file_identity(os.fstat(stream.fileno())) == _file_identity(before),
+            "compiled SDK input changed while reading",
+        )
+    _no_compiled_links(path)
+    require(_file_identity(path.lstat()) == _file_identity(before), "compiled SDK input changed after reading")
+    return payload
+
+
+def _closed_record(pairs: list[tuple[str, object]]) -> dict:
+    result = {}
+    for key, value in pairs:
+        require(key not in result, "compiled SDK producer record repeats a JSON key")
+        result[key] = value
+    return result
+
+
+def verify_compiled_inputs(record: dict, pinned: dict) -> None:
+    require(isinstance(pinned, dict) and set(pinned) == {"schemaVersion", "depotTools", "cipd", "pythonBootstrap"}, "compiled SDK input lock field set differs")
+    require(type(pinned["schemaVersion"]) is int and pinned["schemaVersion"] == 1, "compiled SDK input lock version differs")
+    require(
+        pinned["pythonBootstrap"] == PYTHON_BOOTSTRAP
+        and pinned["pythonBootstrap"]["allowPackageInstall"] is False,
+        "compiled SDK Python bootstrap policy differs",
+    )
+    depot = pinned["depotTools"]
+    require(
+        isinstance(depot, dict) and set(depot) == {"repository", "revision", "cipdClientVersion", "cipdClientSha256"}
+        and depot["repository"] == "https://chromium.googlesource.com/chromium/tools/depot_tools.git"
+        and isinstance(depot["revision"], str) and re.fullmatch(r"[0-9a-f]{40}", depot["revision"]) is not None
+        and isinstance(depot["cipdClientVersion"], str) and CIPD_INSTANCE.fullmatch(depot["cipdClientVersion"]) is not None
+        and isinstance(depot["cipdClientSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", depot["cipdClientSha256"]) is not None,
+        "compiled SDK depot tools input lock is incomplete",
+    )
+    require(isinstance(pinned["cipd"], dict) and bool(pinned["cipd"]), "compiled SDK CIPD input lock is missing")
+    for name, instance in pinned["cipd"].items():
+        require(
+            re.fullmatch(r"[a-z0-9_+.-]+(?:/[a-z0-9_+.-]+)+", name) is not None
+            and isinstance(instance, str) and CIPD_INSTANCE.fullmatch(instance) is not None,
+            "compiled SDK CIPD input is not immutable",
+        )
+    require(
+        json.dumps(record["inputs"], sort_keys=True, allow_nan=False) == json.dumps(pinned, sort_keys=True, allow_nan=False),
+        "compiled SDK inputs differ from the trusted lock",
+    )
+    dependencies = record["resolvedDependencies"]
+    require(isinstance(dependencies, dict) and 0 < len(dependencies) <= MAX_MEMBERS, "compiled SDK resolved dependency inventory is missing")
+    packages = {}
+    installed = {}
+    for name, item in dependencies.items():
+        require(isinstance(name, str) and 0 < len(name) <= 1024, "compiled SDK dependency path is invalid")
+        require(isinstance(item, dict) and set(item) == {"url", "rev"}, "compiled SDK dependency field set differs")
+        url, revision = item["url"], item["rev"]
+        if url is None and revision is None:
+            continue
+        require(isinstance(url, str) and isinstance(revision, str), "compiled SDK dependency identity is missing")
+        prefix = "https://chrome-infra-packages.appspot.com/"
+        if url.startswith(prefix):
+            package = url[len(prefix):]
+            require(CIPD_INSTANCE.fullmatch(revision) is not None, "compiled SDK dependency instance is mutable")
+            require(package not in packages or packages[package] == revision, "compiled SDK dependency instance conflicts")
+            packages[package] = revision
+            directory = name.split(":", 1)[0]
+            require(
+                directory.startswith("sdk/") and "\\" not in directory
+                and all(part not in ("", ".", "..") for part in directory.split("/")),
+                "compiled SDK installed CIPD directory is invalid",
+            )
+            installed.setdefault(directory, []).append({"package": package, "instanceId": revision})
+        else:
+            require(url.startswith("https://") and re.fullmatch(r"[0-9a-f]{40}", revision) is not None, "compiled SDK Git dependency is not pinned")
+    require(packages == pinned["cipd"], "compiled SDK resolved CIPD closure differs")
+    for rows in installed.values():
+        rows.sort(key=lambda item: item["package"])
+        require(len({row["package"] for row in rows}) == len(rows), "compiled SDK installed CIPD package repeats")
+    require(record["installedCipd"] == installed, "compiled SDK installed CIPD inventory differs from resolved pins")
+    require(dependencies.get("sdk") == {"url": "https://dart.googlesource.com/sdk.git", "rev": record["sdkRevision"]}, "compiled SDK resolved source differs")
+    tools = record["toolFiles"]
+    require(isinstance(tools, dict) and set(tools) == set(BUILD_TOOL_PATHS), "compiled SDK tool inventory field set differs")
+    for row in tools.values():
+        require(
+            isinstance(row, dict) and set(row) == {"bytes", "sha256"}
+            and type(row["bytes"]) is int and 0 < row["bytes"] <= MAX_MEMBER_BYTES
+            and isinstance(row["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is not None,
+            "compiled SDK tool measurement is invalid",
+        )
+    host = record["hostTools"]
+    require(isinstance(host, dict) and set(host) == {"python", "git", "pythonModules"}, "compiled SDK host tool field set differs")
+    for name, path, prefix in (("python", "/usr/bin/python3", "Python "), ("git", "/usr/bin/git", "git version ")):
+        row = host[name]
+        require(
+            isinstance(row, dict) and set(row) == {"path", "version", "bytes", "sha256"}
+            and row["path"] == path and isinstance(row["version"], str)
+            and row["version"].startswith(prefix) and len(row["version"]) <= 256
+            and all(32 <= ord(char) < 127 for char in row["version"])
+            and type(row["bytes"]) is int and 0 < row["bytes"] <= MAX_MEMBER_BYTES
+            and isinstance(row["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is not None,
+            "compiled SDK host executable measurement is invalid",
+        )
+    modules = host["pythonModules"]
+    require(isinstance(modules, dict) and 0 < len(modules) <= 4096, "compiled SDK imported Python module inventory is missing")
+    for name, row in modules.items():
+        require(isinstance(name, str) and 0 < len(name) <= 256 and all(32 <= ord(char) < 127 for char in name), "compiled SDK Python module identity is invalid")
+        require(isinstance(row, dict) and set(row) == {"path", "bytes", "sha256"}, "compiled SDK Python module field set differs")
+        path = row["path"]
+        require(
+            isinstance(path, str) and len(path.encode("utf-8")) <= 1024
+            and path.startswith(("/usr/", "depot_tools/third_party/"))
+            and "\\" not in path and ":" not in path
+            and not any(ord(char) < 32 or ord(char) == 127 for char in path)
+            and all(part not in ("", ".", "..") for part in path.lstrip("/").split("/"))
+            and type(row["bytes"]) is int and 0 <= row["bytes"] <= MAX_MEMBER_BYTES
+            and isinstance(row["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", row["sha256"]) is not None,
+            "compiled SDK Python module measurement is invalid",
+        )
+
+
+def read_compiled_record(path: Path, abi: str, lock: dict, input_lock: Path = SOURCE_BUILD_LOCK_PATH) -> dict:
+    """Bind a build job record to this repository, checkout, run and attempt."""
+    raw = _compiled_bytes(path, MAX_BUILD_RECORD_BYTES)
+    try:
+        record = json.loads(raw.decode("utf-8", "strict"), object_pairs_hook=_closed_record)
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise Blocked("compiled SDK producer record is not strict JSON") from error
+    return validate_compiled_record(record, abi, lock, input_lock)
+
+
+def validate_compiled_record(
+    record: dict, abi: str, lock: dict, input_lock: Path = SOURCE_BUILD_LOCK_PATH,
+    *, environ: dict[str, str] | None = None,
+) -> dict:
+    """Validate the same internal build facts at ingress and receipt emission."""
+    try:
+        return _validate_compiled_record(record, abi, lock, input_lock, os.environ if environ is None else environ)
+    except Blocked:
+        raise
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError, RecursionError) as error:
+        raise Blocked(f"compiled SDK record is unreadable or malformed: {type(error).__name__}") from error
+
+
+def _validate_compiled_record(record: dict, abi: str, lock: dict, input_lock: Path, environ: dict[str, str]) -> dict:
+    require(abi in ABIS, "compiled SDK selected ABI is unsupported")
+    require(isinstance(record, dict) and set(record) == BUILD_RECORD_KEYS, "compiled SDK producer record field set differs")
+    require(type(record["schemaVersion"]) is int and record["schemaVersion"] == 1, "compiled SDK record version differs")
+    require(
+        environ.get("GITHUB_ACTIONS") == "true" and environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+        "compiled SDK ingress requires GitHub-hosted Actions",
+    )
+    require(environ.get("GITHUB_SERVER_URL") == "https://github.com", "compiled SDK build is not on GitHub")
+    require(record["repository"] == environ.get("GITHUB_REPOSITORY") == ENTERPRISE_REPO, "compiled SDK repository differs")
+    require(
+        isinstance(record["sourceSha"], str) and re.fullmatch(r"[0-9a-f]{40}", record["sourceSha"]) is not None
+        and record["sourceSha"] == environ.get("GITHUB_SHA"),
+        "compiled SDK source SHA differs",
+    )
+    for key, environment in (("runId", "GITHUB_RUN_ID"), ("runAttempt", "GITHUB_RUN_ATTEMPT")):
+        require(
+            isinstance(record[key], str) and re.fullmatch(r"[1-9][0-9]{0,19}", record[key]) is not None
+            and record[key] == environ.get(environment),
+            f"compiled SDK {key} differs",
+        )
+    require(
+        isinstance(record["workflowRef"], str)
+        and record["workflowRef"].startswith(f"{ENTERPRISE_REPO}/{BUILD_WORKFLOW}@refs/")
+        and record["workflowRef"] == environ.get("GITHUB_WORKFLOW_REF"),
+        "compiled SDK workflow differs",
+    )
+    require(record["job"] == "build-android-sdk" and record["abi"] == abi, "compiled SDK producer job or ABI differs")
+    sdk = lock["runtime"]
+    require(
+        record["sdkRepository"] == sdk["source"]["repository"]
+        and record["sdkRevision"] == sdk["source"]["revision"]
+        and record["sdkVersion"] == sdk["sdkVersion"],
+        "compiled SDK source or version differs from the lock",
+    )
+    command = ["./tools/build.py", "--no-rbe", "--arch", "arm64" if abi == "arm64-v8a" else "x64", "--mode", "release", "--os", "android", "create_sdk"]
+    require(record["buildCommand"] == command, "compiled SDK build command differs")
+    require(record["builderImage"] == BUILD_IMAGE, "compiled SDK builder image differs")
+    require(record["builderConfig"] == BUILD_CONFIG, "compiled SDK builder config differs")
+    require(
+        record["sourceMethod"] == "git-exact-commit" and record["postprocessing"] == "none"
+        and record["qualification"] == "internal-source-build-only",
+        "compiled SDK build boundary differs",
+    )
+    seconds = record["buildSeconds"]
+    require(type(seconds) in (int, float) and seconds > 0 and (type(seconds) is int or math.isfinite(seconds)), "compiled SDK build duration is invalid")
+    require(isinstance(record["gnArgs"], str) and 0 < len(record["gnArgs"].encode("utf-8")) <= 65536, "compiled SDK effective GN arguments are missing or too large")
+    require(record["gnArgsSha256"] == sha256_bytes(record["gnArgs"].encode("utf-8")), "compiled SDK effective GN argument hash differs")
+    try:
+        pinned = json.loads(_compiled_bytes(input_lock, MAX_BUILD_RECORD_BYTES).decode("utf-8", "strict"), object_pairs_hook=_closed_record)
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise Blocked("compiled SDK input lock is not strict JSON") from error
+    verify_compiled_inputs(record, pinned)
+    archive = record["archive"]
+    require(
+        isinstance(archive, dict) and set(archive) == {"path", "bytes", "sha256"}
+        and archive["path"] == "dart-sdk.tar"
+        and type(archive["bytes"]) is int and 0 < archive["bytes"] <= MAX_TOTAL_BYTES + MAX_MEMBERS * 4096
+        and isinstance(archive["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", archive["sha256"]) is not None,
+        "compiled SDK transfer archive identity is invalid",
+    )
+    require(isinstance(record["treeSha256"], str) and re.fullmatch(r"[0-9a-f]{64}", record["treeSha256"]) is not None, "compiled SDK tree digest is invalid")
+    require(type(record["fileCount"]) is int and 0 < record["fileCount"] <= MAX_MEMBERS, "compiled SDK file count is invalid")
+    require(type(record["totalBytes"]) is int and 0 < record["totalBytes"] <= MAX_TOTAL_BYTES, "compiled SDK total bytes are invalid")
+    return record
+
+
+def compiled_sdk_tree(root: Path, abi: str) -> dict[str, tuple[Path, int, str]]:
+    """Inspect every SDK file, including symbols, without a packaging cleaner."""
+    root = _no_compiled_links(root)
+    require(root.is_dir(), "compiled SDK root is not a directory")
+    pending = [root]
+    rows = {}
+    visited = total = 0
+    while pending:
+        directory = pending.pop()
+        _no_compiled_links(directory)
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                visited += 1
+                require(visited <= MAX_MEMBERS, "compiled SDK entry count exceeds the bound")
+                path = Path(entry.path)
+                relative = path.relative_to(root).as_posix()
+                require(
+                    len(relative.encode("utf-8")) <= 1024
+                    and len(relative.split("/")) <= 64
+                    and all(len(part.encode("utf-8")) <= 255 for part in relative.split("/"))
+                    and not any(ord(char) < 32 or ord(char) == 127 for char in relative)
+                    and "\\" not in relative and ":" not in relative,
+                    "compiled SDK relative path is unsafe",
+                )
+                info = entry.stat(follow_symlinks=False)
+                _no_compiled_links(path)
+                if stat.S_ISDIR(info.st_mode):
+                    pending.append(path)
+                    continue
+                payload = _compiled_bytes(path, MAX_MEMBER_BYTES)
+                total += len(payload)
+                require(total <= MAX_TOTAL_BYTES, "compiled SDK tree exceeds the byte bound")
+                if payload.startswith(b"\x7fELF"):
+                    try:
+                        inspect_native(payload, abi)
+                    except Blocked as error:
+                        raise Blocked(f"{error}; sdkPath={native_diagnostic_text(relative)}") from error
+                rows[relative] = (path, len(payload), sha256_bytes(payload))
+    return rows
+
+
+def read_compiled_inputs(
+    root: Path, abi: str, lock: dict, input_lock: Path = SOURCE_BUILD_LOCK_PATH,
+) -> tuple[tuple[str, list[tuple[str, Path]], dict[str, str]], dict, dict[str, str]]:
+    directory = _no_compiled_links(root / abi)
+    require(directory.is_dir(), "compiled SDK ABI directory is missing")
+    record = read_compiled_record(directory / "producer-record.json", abi, lock, input_lock)
+    rows = compiled_sdk_tree(directory / "dart-sdk", abi)
+    listing = "".join(f"{row[2]}  {relative}\n" for relative, row in sorted(rows.items())).encode("utf-8")
+    require(
+        len(rows) == record["fileCount"] and sum(row[1] for row in rows.values()) == record["totalBytes"]
+        and sha256_bytes(listing) == record["treeSha256"],
+        "compiled SDK tree differs from its producer record",
+    )
+    require(all(name in rows for name in lock["runtime"]["requiredFiles"]), f"{abi}: compiled SDK lacks a required file")
+    version = _compiled_bytes(rows["version"][0], MAX_MEMBER_BYTES).decode("utf-8").strip()
+    require(version == lock["runtime"]["sdkVersion"], f"{abi}: compiled SDK version differs from the lock")
+    return (version, [(name, row[0]) for name, row in sorted(rows.items())], {}), record, {name: row[2] for name, row in rows.items()}
+
+
 def preflight_materialized(
     abi_inputs: dict[str, tuple[str, list[tuple[str, Path]], dict[str, str]]],
     worker: dict[str, bytes],
@@ -774,6 +1102,8 @@ def stage_abi(
     output: Path,
     sizes: dict[str, int],
     extra_needed: set[str] | None = None,
+    *,
+    source_hashes: dict[str, str] | None = None,
 ) -> dict:
     version, entries, alias_for = inputs
     runtime = lock["runtime"]
@@ -794,12 +1124,14 @@ def stage_abi(
     native_payloads: dict[str, bytes] = {}
 
     for relative, path in entries:
-        payload = path.read_bytes()
+        payload = _compiled_bytes(path, MAX_MEMBER_BYTES) if source_hashes is not None else path.read_bytes()
         require(
             len(payload) == sizes[relative],
             f"{abi}: {relative} size changed after materialized preflight",
         )
         digest = sha256_bytes(payload)
+        if source_hashes is not None:
+            require(digest == source_hashes.get(relative), f"{abi}: compiled SDK file changed before staging")
         if payload[:4] == b"\x7fELF":
             try:
                 _elf, kind, evidence = inspect_native(payload, abi)
@@ -897,15 +1229,15 @@ def stage_abi(
         "runtime lock vmFile must stay the staged VM location",
     )
 
-    return {
+    result = {
         "abi": abi,
-        "package": {
+        **({"package": {
             "filename": lock["runtime"]["acquisition"]["packages"][abi]["filename"],
             "size": lock["runtime"]["acquisition"]["packages"][abi]["size"],
             "sha256": lock["runtime"]["acquisition"]["packages"][abi]["sha256"],
             "sizeVerified": True,
             "hashVerified": True,
-        },
+        }} if source_hashes is None else {}),
         "sdkVersion": version,
         "native": sorted(native, key=lambda item: item["file"]),
         "nativeEvidence": sorted(evidence_records, key=lambda item: item["file"]),
@@ -914,6 +1246,7 @@ def stage_abi(
         "links": [],
         "vm": vm["file"],
     }
+    return result
 
 
 # --------------------------------------------------------------------------- #
@@ -979,7 +1312,8 @@ def verify_no_elf_in_data(output: Path) -> None:
 # Inventory
 # --------------------------------------------------------------------------- #
 def build_inventory(
-    lock: dict, abis: list[dict], worker: list[dict], notices: list[dict] | None = None
+    lock: dict, abis: list[dict], worker: list[dict], notices: list[dict] | None = None,
+    *, source_build: dict | None = None,
 ) -> dict:
     runtime = lock["runtime"]
     acquisition = runtime["acquisition"]
@@ -1003,7 +1337,7 @@ def build_inventory(
         key = (row["path"], row["abi"])
         require(key not in seen, f"duplicate asset row {row['path']} for {row['abi']}")
         seen.add(key)
-    return {
+    result = {
         "schemaVersion": 1,
         "language": lock["language"],
         "applicationId": lock["applicationId"],
@@ -1055,6 +1389,21 @@ def build_inventory(
         },
         "links": [],
     }
+    if source_build is not None:
+        del result["runtime"]["acquisition"]
+        result["runtime"]["sourceBuild"] = source_build
+        result["runtime"]["vmCompiledThisRun"] = True
+        result["runtime"]["provenance"] = {
+            "classification": "same-attempt-source-build",
+            "releaseQualified": False,
+            "emitsProducerNull": False,
+            "statement": "The hosted SDK build records and complete input trees match this repository, source SHA, run and attempt. The staged files preserve the measured pre-cleaner SDK bytes.",
+            "notAComplianceClaim": [
+                "This internal build record is not a public release record or an authenticated separate runtimeBuildReceipt.",
+                "SDK source build and byte equality do not prove installed execution, parity, signing or availability.",
+            ],
+        }
+    return result
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -1136,6 +1485,63 @@ def prepare(
     write_json(output / "runtime-inventory.json", inventory)
     write_checksums(output)
     return inventory
+
+
+def prepare_compiled(
+    compiled_root: Path,
+    app_dir: Path,
+    output: Path,
+    lock: dict | None = None,
+    *,
+    driver_root: Path | None = None,
+    input_lock: Path = SOURCE_BUILD_LOCK_PATH,
+) -> dict:
+    """Stage only run-bound pre-cleaner SDK trees, never fall back to .deb inputs."""
+    lock = lock or load_lock()
+    try:
+        compiled_root = _no_compiled_links(compiled_root)
+        require(compiled_root.is_dir(), "compiled SDK input directory is missing")
+        require({entry.name for entry in compiled_root.iterdir()} == set(ABIS), "compiled SDK ABI directory set differs")
+        output_root = output.resolve()
+        require(
+            not output_root.is_relative_to(compiled_root) and not compiled_root.is_relative_to(output_root),
+            "compiled SDK input and output directories must not overlap",
+        )
+        require(app_dir.is_dir(), "application directory is missing")
+        ancestor = output
+        while not ancestor.exists():
+            ancestor = ancestor.parent
+        _no_compiled_links(ancestor)
+        if output.exists():
+            require(not any(output.iterdir()), "output directory must be absent or empty")
+        drivers, notice_payloads = read_driver_inputs(driver_root, lock)
+        worker_payloads = read_worker_inputs(app_dir, lock)
+        admitted = {abi: read_compiled_inputs(compiled_root, abi, lock, input_lock) for abi in ABIS}
+        abi_inputs = {abi: item[0] for abi, item in admitted.items()}
+        source_build = {abi: item[1] for abi, item in admitted.items()}
+        hashes = {abi: item[2] for abi, item in admitted.items()}
+        sizes = preflight_materialized(abi_inputs, worker_payloads, drivers, notice_payloads)
+        output.mkdir(parents=True, exist_ok=True)
+        abis = [stage_abi(
+            abi_inputs[abi], abi, lock, output, sizes[abi],
+            set(drivers[abi][1]["needed"]) if abi in drivers else set(), source_hashes=hashes[abi],
+        ) for abi in ABIS]
+        notices = stage_drivers(output, abis, drivers, notice_payloads)
+        for entry in abis:
+            verify_native_dependencies(entry)
+        worker = stage_worker(output, worker_payloads)
+        verify_no_elf_in_data(output)
+        for abi in ABIS:
+            _inputs, record, final_hashes = read_compiled_inputs(compiled_root, abi, lock, input_lock)
+            require(record == source_build[abi] and final_hashes == hashes[abi], "compiled SDK producer inputs changed during staging")
+        inventory = build_inventory(lock, abis, worker, notices, source_build=source_build)
+        write_json(output / "runtime-inventory.json", inventory)
+        write_checksums(output)
+        return inventory
+    except Blocked:
+        raise
+    except (OSError, ValueError, UnicodeError, KeyError, TypeError) as error:
+        raise Blocked(f"compiled SDK input is unreadable or malformed: {type(error).__name__}") from error
 
 
 def read_driver_inputs(
@@ -1257,8 +1663,9 @@ def verify_native_dependencies(entry: dict) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arm64-deb", required=True, type=Path)
-    parser.add_argument("--x64-deb", required=True, type=Path)
+    parser.add_argument("--arm64-deb", type=Path)
+    parser.add_argument("--x64-deb", type=Path)
+    parser.add_argument("--compiled-sdk-root", type=Path, help="Same-attempt ROOT/<abi>/{dart-sdk/,producer-record.json}")
     parser.add_argument("--app-dir", required=True, type=Path)
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--stage-dir", type=Path)
@@ -1268,17 +1675,26 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("GITHUB_ACTIONS") != "true":
         raise SystemExit("cloud-only: runtime preparation runs in GitHub Actions")
 
-    stage = args.stage_dir or Path(tempfile.mkdtemp(prefix="qfli-json-runtime-"))
+    if args.compiled_sdk_root is not None:
+        if args.arm64_deb is not None or args.x64_deb is not None or args.stage_dir is not None:
+            parser.error("compiled SDK ingress cannot use Debian inputs or extraction scratch")
+    elif args.arm64_deb is None or args.x64_deb is None:
+        parser.error("both Debian inputs or --compiled-sdk-root are required")
+
+    stage = None if args.compiled_sdk_root is not None else args.stage_dir or Path(tempfile.mkdtemp(prefix="qfli-json-runtime-"))
     try:
-        inventory = prepare(
-            args.arm64_deb, args.x64_deb, args.app_dir, args.output_dir, stage,
-            driver_root=args.driver_root,
-        )
+        if args.compiled_sdk_root is not None:
+            inventory = prepare_compiled(args.compiled_sdk_root, args.app_dir, args.output_dir, driver_root=args.driver_root)
+        else:
+            inventory = prepare(
+                args.arm64_deb, args.x64_deb, args.app_dir, args.output_dir, stage,
+                driver_root=args.driver_root,
+            )
     except Blocked as error:
         print(f"runtime-blocked: {error}", file=sys.stderr)
         return 2
     finally:
-        if args.stage_dir is None:
+        if stage is not None and args.stage_dir is None:
             shutil.rmtree(stage, ignore_errors=True)
 
     for abi in inventory["abis"]:

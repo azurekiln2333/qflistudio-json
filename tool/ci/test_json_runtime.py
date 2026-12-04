@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import unittest
 from unittest import mock
+from contextlib import redirect_stderr, redirect_stdout
 
 if os.environ.get("GITHUB_ACTIONS") != "true":
     raise RuntimeError("cloud-only: runtime preparation regressions run in GitHub Actions")
@@ -30,6 +31,12 @@ RECEIPT_ENVIRONMENT = {
     "GITHUB_RUN_ID": "100",
     "GITHUB_RUN_ATTEMPT": "1",
     "GITHUB_SERVER_URL": "https://github.com",
+}
+COMPILED_ENVIRONMENT = {
+    **RECEIPT_ENVIRONMENT,
+    "GITHUB_ACTIONS": "true",
+    "RUNNER_ENVIRONMENT": "github-hosted",
+    "GITHUB_WORKFLOW_REF": "azurekiln2333/qflistudio-json/.github/workflows/json-toolchain-runtime.yml@refs/pull/9/merge",
 }
 
 
@@ -269,6 +276,330 @@ class RuntimePreparationTests(unittest.TestCase):
         # without a staged file, so a passing run proves both.
         for abi in ("arm64-v8a", "x86_64"):
             self.assertFalse((out / "assets/qfli-toolchain/data" / abi / "dart-sdk" / "dart-sdk").exists())
+
+    def compiled_inputs(self):
+        root = self.tmp / "compiled-inputs"
+        records = {}
+        pins = {
+            "schemaVersion": 1,
+            "depotTools": {
+                "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
+                "revision": "1" * 40, "cipdClientVersion": "3" * 40,
+                "cipdClientSha256": "2" * 64,
+            },
+            "cipd": {"fixture/package/linux-amd64": "4" * 40},
+            "pythonBootstrap": {
+                "kind": "container-system-python", "python": "/usr/bin/python3",
+                "vpythonBypass": "manually managed python not supported by chrome operations",
+                "allowPackageInstall": False,
+            },
+        }
+        self.source_build_lock = self.tmp / "source-build.lock.json"
+        runtime.write_json(self.source_build_lock, pins)
+        for abi, machine, arch in (("arm64-v8a", 183, "arm64"), ("x86_64", 62, "x64")):
+            sdk = root / abi / "dart-sdk"
+            prefix = runtime.TERMUX_SDK_SUFFIX + "/"
+            rows = {name.removeprefix(prefix): payload for name, payload in sdk_entries(machine).items()}
+            for relative, payload in rows.items():
+                path = sdk / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(payload)
+            listing = "".join(f"{hashlib.sha256(payload).hexdigest()}  {name}\n" for name, payload in sorted(rows.items()))
+            record = {
+                "schemaVersion": 1, "repository": RECEIPT_ENVIRONMENT["GITHUB_REPOSITORY"],
+                "sourceSha": RECEIPT_ENVIRONMENT["GITHUB_SHA"], "workflowRef": COMPILED_ENVIRONMENT["GITHUB_WORKFLOW_REF"],
+                "runId": "100", "runAttempt": "1", "job": "build-android-sdk", "abi": abi,
+                "sdkRepository": "dart-lang/sdk", "sdkRevision": "04bcd1036cdc799ac6564988f159ee454d42c822", "sdkVersion": "3.13.5",
+                "treeSha256": hashlib.sha256(listing.encode("utf-8")).hexdigest(),
+                "fileCount": len(rows), "totalBytes": sum(map(len, rows.values())),
+                "archive": {"path": "dart-sdk.tar", "bytes": 12345, "sha256": "a" * 64},
+                "builderImage": "ghcr.io/termux/package-builder@sha256:191d41075f60f79c287735433777c94d38a869d652690fef3db7eae20a20c6d2",
+                "builderConfig": "sha256:4e7fdf76aa062f9593f77c382eff9a81f7840e3f8c6dacebc187e5c30cdddf37",
+                "inputs": pins,
+                "resolvedDependencies": {
+                    "sdk": {"url": "https://dart.googlesource.com/sdk.git", "rev": "04bcd1036cdc799ac6564988f159ee454d42c822"},
+                    "sdk/test-fixture": {"url": "https://chrome-infra-packages.appspot.com/fixture/package/linux-amd64", "rev": "4" * 40},
+                    "sdk/optional": {"url": None, "rev": None},
+                },
+                "installedCipd": {"sdk/test-fixture": [{"package": "fixture/package/linux-amd64", "instanceId": "4" * 40}]},
+                "hostTools": {
+                    "python": {"path": "/usr/bin/python3", "version": "Python 3.12.3", "bytes": 64000, "sha256": "6" * 64},
+                    "git": {"path": "/usr/bin/git", "version": "git version 2.43.0", "bytes": 64000, "sha256": "7" * 64},
+                    "pythonModules": {
+                        "httplib2": {"path": "depot_tools/third_party/httplib2/__init__.py", "bytes": 1024, "sha256": "8" * 64},
+                        "requests": {"path": "/usr/lib/python3/dist-packages/requests/__init__.py", "bytes": 2048, "sha256": "9" * 64},
+                    },
+                },
+                "toolFiles": {name: {"bytes": 32, "sha256": "5" * 64} for name in (
+                    "DEPS", "tools/build.py", "tools/gn.py", "tools/sdks/dart-sdk/bin/dart",
+                    "buildtools/gn", "buildtools/ninja/ninja", "buildtools/linux-x64/clang/bin/clang",
+                    "buildtools/linux-x64/clang/bin/ld.lld", "buildtools/linux-x64/clang/bin/llvm-strip",
+                    "third_party/android_tools/ndk/source.properties",
+                    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang",
+                    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++",
+                    "third_party/android_tools/ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip",
+                )},
+                "buildCommand": ["./tools/build.py", "--no-rbe", "--arch", arch, "--mode", "release", "--os", "android", "create_sdk"],
+                "gnArgs": 'target_os = "android"\nis_debug = false\n',
+                "gnArgsSha256": hashlib.sha256(b'target_os = "android"\nis_debug = false\n').hexdigest(),
+                "buildSeconds": 1.25, "sourceMethod": "git-exact-commit", "postprocessing": "none",
+                "qualification": "internal-source-build-only",
+            }
+            runtime.write_json(root / abi / "producer-record.json", record)
+            records[abi] = record
+        return root, records
+
+    def compiled_prepare(self, root, **kwargs):
+        with mock.patch.dict(os.environ, COMPILED_ENVIRONMENT):
+            return runtime.prepare_compiled(root, self.app, self.tmp / "out", self.lock, input_lock=self.source_build_lock, **kwargs)
+
+    def test_compiled_tree_retains_full_precleaner_bytes_and_run_bound_records(self):
+        root, records = self.compiled_inputs()
+        inventory = self.compiled_prepare(root, driver_root=self.write_driver_install())
+        facts = inventory["runtime"]
+        self.assertTrue(facts["vmCompiledThisRun"])
+        self.assertNotIn("acquisition", facts)
+        self.assertEqual(facts["sourceBuild"], records)
+        self.assertEqual(facts["provenance"]["classification"], "same-attempt-source-build")
+        self.assertIs(facts["provenance"]["releaseQualified"], False)
+        self.assertIs(facts["provenance"]["emitsProducerNull"], False)
+        self.assertNotIn("producer", facts)
+        for entry in inventory["abis"]:
+            abi = entry["abi"]
+            self.assertNotIn("package", entry)
+            native = {item["sdkPath"]: item for item in entry["nativeEvidence"] if "sdkPath" in item}
+            data = {item["path"].removeprefix("dart-sdk/"): item for item in entry["data"]}
+            self.assertIn("bin/dartvm.sym", data)
+            for name, item in {**native, **data}.items():
+                expected = (root / abi / "dart-sdk" / name).read_bytes()
+                self.assertEqual(item["sha256"], hashlib.sha256(expected).hexdigest())
+                if name in native:
+                    actual = self.tmp / "out/jniLibs" / abi / item["file"]
+                else:
+                    actual = self.tmp / "out/assets/qfli-toolchain/data" / abi / item["path"]
+                self.assertEqual(actual.read_bytes(), expected)
+        self.assertTrue((self.tmp / "out/SHA256SUMS").is_file())
+
+    def test_compiled_record_refuses_cross_run_attempt_repo_source_workflow_and_abi(self):
+        root, records = self.compiled_inputs()
+        path = root / "x86_64/producer-record.json"
+        for key, value in (
+            ("repository", "foreign/repository"), ("sourceSha", "1" * 40), ("sourceSha", "A" * 40),
+            ("runId", "101"), ("runAttempt", "2"), ("runAttempt", 1), ("job", "stage-runtime"),
+            ("workflowRef", COMPILED_ENVIRONMENT["GITHUB_WORKFLOW_REF"].replace("json-toolchain-runtime", "app-installers")),
+            ("abi", "arm64-v8a"), ("sdkRepository", "foreign/sdk"), ("sdkRevision", "2" * 40),
+            ("sdkVersion", "3.14.0"), ("builderImage", "ghcr.io/termux/package-builder:latest"),
+            ("buildCommand", ["download", "dart.deb"]), ("gnArgs", ""), ("inputs", {}),
+            ("fileCount", True), ("totalBytes", False), ("schemaVersion", True),
+            ("builderConfig", "sha256:" + "0" * 64), ("sourceMethod", "release-archive"),
+            ("postprocessing", "elf-cleaner"), ("qualification", "release-qualified"),
+            ("buildSeconds", 0), ("buildSeconds", True), ("buildSeconds", float("inf")),
+            ("gnArgsSha256", "0" * 64), ("toolFiles", {}), ("resolvedDependencies", {}),
+            ("installedCipd", {}), ("hostTools", {}),
+        ):
+            with self.subTest(key=key, value=value):
+                record = {**records["x86_64"], key: value}
+                runtime.write_json(path, record)
+                with self.assertRaises(runtime.Blocked):
+                    self.compiled_prepare(root)
+                self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_compiled_input_measurements_match_frozen_dependency_and_tool_inventory(self):
+        root, records = self.compiled_inputs()
+        path = root / "x86_64/producer-record.json"
+        original = records["x86_64"]
+        mutated = []
+        record = json.loads(json.dumps(original))
+        record["inputs"]["cipd"]["fixture/package/linux-amd64"] = "6" * 40
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        record["inputs"]["schemaVersion"] = True
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        record["resolvedDependencies"]["sdk/test-fixture"]["rev"] = "6" * 40
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        record["resolvedDependencies"]["sdk/unpinned"] = {"url": "https://example.com/source.git", "rev": "main"}
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        del record["resolvedDependencies"]["sdk/test-fixture"]
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        record["toolFiles"]["buildtools/gn"]["bytes"] = True
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        record["toolFiles"]["buildtools/gn"]["sha256"] = "X" * 64
+        mutated.append(record)
+        record = json.loads(json.dumps(original))
+        del record["toolFiles"]["buildtools/linux-x64/clang/bin/llvm-strip"]
+        mutated.append(record)
+        for index, record in enumerate(mutated):
+            with self.subTest(index=index):
+                runtime.write_json(path, record)
+                with self.assertRaises(runtime.Blocked):
+                    self.compiled_prepare(root)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_compiled_record_requires_actual_installed_pins_and_fixed_python_bootstrap(self):
+        root, records = self.compiled_inputs()
+        path = root / "arm64-v8a/producer-record.json"
+        original = records["arm64-v8a"]
+        mutations = (
+            (("inputs", "pythonBootstrap", "allowPackageInstall"), True),
+            (("inputs", "pythonBootstrap", "allowPackageInstall"), 0),
+            (("inputs", "pythonBootstrap", "python"), "/opt/python3"),
+            (("inputs", "pythonBootstrap", "vpythonBypass"), ""),
+            (("installedCipd", "sdk/test-fixture"), [{"package": "fixture/package/linux-amd64", "instanceId": "0" * 40}]),
+            (("installedCipd", "sdk/test-fixture"), [{"package": "fixture/package/linux-amd64", "instanceId": "4" * 40}] * 2),
+            (("installedCipd", "sdk/foreign"), [{"package": "fixture/package/linux-amd64", "instanceId": "4" * 40}]),
+            (("hostTools", "python", "path"), "/work/venv/bin/python3"),
+            (("hostTools", "git", "bytes"), True),
+            (("hostTools", "python", "version"), "Python unknown\n"),
+            (("hostTools", "pythonModules"), {}),
+            (("hostTools", "pythonModules", "httplib2", "path"), "/work/pip/httplib2/__init__.py"),
+            (("hostTools", "pythonModules", "httplib2", "path"), "/usr/../work/untrusted.py"),
+            (("hostTools", "pythonModules", "httplib2", "sha256"), "not-a-hash"),
+        )
+        for keys, value in mutations:
+            with self.subTest(keys=keys, value=value):
+                record = json.loads(json.dumps(original))
+                container = record
+                for key in keys[:-1]:
+                    container = container[key]
+                container[keys[-1]] = value
+                runtime.write_json(path, record)
+                with self.assertRaises(runtime.Blocked):
+                    self.compiled_prepare(root)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_compiled_record_changes_after_staging_prevent_inventory_publication(self):
+        root, records = self.compiled_inputs()
+        original = runtime.stage_worker
+
+        def replace_record(*args):
+            result = original(*args)
+            record = {**records["arm64-v8a"], "buildSeconds": 99.5}
+            runtime.write_json(root / "arm64-v8a/producer-record.json", record)
+            return result
+
+        with mock.patch.object(runtime, "stage_worker", side_effect=replace_record):
+            with self.assertRaisesRegex(runtime.Blocked, "changed during staging"):
+                self.compiled_prepare(root)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_compiled_record_requires_closed_strict_json_and_complete_tree(self):
+        root, records = self.compiled_inputs()
+        path = root / "arm64-v8a/producer-record.json"
+        original = json.dumps(records["arm64-v8a"])
+        for raw in (
+            original[:-1] + ', "runId":"100"}',
+            original[:-1] + ', "producer":null}',
+            original.replace('"treeSha256"', '"unexpectedTree"'),
+            original.replace('"schemaVersion": 1', '"schemaVersion": 1.0'),
+            '[1,2,3]', '\ufeff' + original,
+        ):
+            with self.subTest(raw=raw[:60]):
+                path.write_text(raw, encoding="utf-8")
+                with self.assertRaises(runtime.Blocked):
+                    self.compiled_prepare(root)
+        runtime.write_json(path, records["arm64-v8a"])
+        sdk = root / "arm64-v8a/dart-sdk"
+        for relative in ("bin/dartvm", "bin/dartvm.sym", "lib/core/core.dart", "version"):
+            with self.subTest(relative=relative):
+                target = sdk / relative
+                original_bytes = target.read_bytes()
+                target.write_bytes(original_bytes + b"mutation")
+                with self.assertRaisesRegex(runtime.Blocked, "tree differs"):
+                    self.compiled_prepare(root)
+                target.write_bytes(original_bytes)
+        (sdk / "new-data").write_bytes(b"unrecorded")
+        with self.assertRaisesRegex(runtime.Blocked, "tree differs"):
+            self.compiled_prepare(root)
+
+    def test_compiled_ingress_rejects_unsafe_native_even_under_symbol_suffix(self):
+        root, _records = self.compiled_inputs()
+        for filename in ("bin/dart", "bin/dartvm.sym"):
+            target = root / "arm64-v8a/dart-sdk" / filename
+            original = target.read_bytes()
+            with self.subTest(filename=filename):
+                target.write_bytes(elf_object(183, pie=True, dynamic_tags=((runtime.DT_FLAGS_1, 1),)))
+                with self.assertRaisesRegex(runtime.Blocked, "neither a PIE nor a shared object"):
+                    self.compiled_prepare(root)
+                target.write_bytes(original)
+        target = root / "x86_64/dart-sdk/bin/dartvm"
+        target.write_bytes(elf_object(183, pie=True))
+        with self.assertRaisesRegex(runtime.Blocked, "not the selected ABI"):
+            self.compiled_prepare(root)
+
+    @unittest.skipUnless(os.name == "posix", "hosted Linux filesystem fixture")
+    def test_compiled_ingress_rejects_linked_roots_members_and_hardlinks(self):
+        root, _records = self.compiled_inputs()
+        target = root / "arm64-v8a/dart-sdk/version"
+        original = target.read_bytes()
+        other = self.tmp / "alias-target"
+        other.write_bytes(original)
+        target.unlink()
+        target.symlink_to(other)
+        with self.assertRaisesRegex(runtime.Blocked, "link"):
+            self.compiled_prepare(root)
+        target.unlink()
+        os.link(other, target)
+        with self.assertRaisesRegex(runtime.Blocked, "single-link"):
+            self.compiled_prepare(root)
+        target.unlink()
+        target.write_bytes(original)
+        alias = self.tmp / "linked-inputs"
+        alias.symlink_to(root, target_is_directory=True)
+        with self.assertRaisesRegex(runtime.Blocked, "link"):
+            self.compiled_prepare(alias)
+
+    def test_compiled_tree_hash_is_checked_again_after_materialized_preflight(self):
+        root, _records = self.compiled_inputs()
+        original = runtime.preflight_materialized
+
+        def change_same_size(*args):
+            result = original(*args)
+            target = root / "x86_64/dart-sdk/lib/core/core.dart"
+            payload = target.read_bytes()
+            target.write_bytes(payload[:-1] + b"!")
+            return result
+
+        with mock.patch.object(runtime, "preflight_materialized", side_effect=change_same_size):
+            with self.assertRaisesRegex(runtime.Blocked, "changed before staging"):
+                self.compiled_prepare(root)
+        self.assertFalse((self.tmp / "out/runtime-inventory.json").exists())
+
+    def test_compiled_ingress_enforces_budgets_and_distinct_empty_output(self):
+        root, _records = self.compiled_inputs()
+        for name in ("MAX_TOTAL_BYTES", "MAX_MEMBER_BYTES", "MAX_MEMBERS", "MAX_BUILD_RECORD_BYTES"):
+            with self.subTest(name=name), mock.patch.object(runtime, name, 1):
+                with self.assertRaises(runtime.Blocked):
+                    self.compiled_prepare(root)
+        with mock.patch.dict(os.environ, COMPILED_ENVIRONMENT):
+            with self.assertRaisesRegex(runtime.Blocked, "must not overlap"):
+                runtime.prepare_compiled(root, self.app, root / "output", self.lock)
+        output = self.tmp / "out"
+        output.mkdir()
+        (output / "existing").write_bytes(b"keep")
+        with self.assertRaisesRegex(runtime.Blocked, "absent or empty"):
+            self.compiled_prepare(root)
+        self.assertEqual((output / "existing").read_bytes(), b"keep")
+
+    def test_compiled_cli_has_exclusive_inputs_without_acquisition_fallback(self):
+        root, _records = self.compiled_inputs()
+        args = ["--compiled-sdk-root", str(root), "--app-dir", str(self.app), "--output-dir", str(self.tmp / "out")]
+        with mock.patch.dict(os.environ, COMPILED_ENVIRONMENT):
+            for extra in (["--arm64-deb", "old.deb"], ["--x64-deb", "old.deb"], ["--stage-dir", "scratch"]):
+                with self.subTest(extra=extra), redirect_stderr(io.StringIO()):
+                    with self.assertRaises(SystemExit):
+                        runtime.main([*args, *extra])
+            original = runtime.prepare_compiled
+            def with_fixture_lock(*call_args, **kwargs):
+                return original(*call_args, **kwargs, input_lock=self.source_build_lock)
+            with mock.patch.object(runtime, "prepare_compiled", side_effect=with_fixture_lock), redirect_stdout(io.StringIO()):
+                self.assertEqual(runtime.main(args), 0)
+        inventory = json.loads((self.tmp / "out/runtime-inventory.json").read_text(encoding="utf-8"))
+        self.assertTrue(inventory["runtime"]["vmCompiledThisRun"])
 
     def test_rejects_wrong_package_hash(self) -> None:
         arm, x64 = deb_for(183), deb_for(62)
