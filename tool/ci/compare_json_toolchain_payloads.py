@@ -395,7 +395,11 @@ def compare_payloads(
         return _compare(Path(product_apk), Path(extension_apk), root, source_sha, run_id, run_attempt)
     except ComparisonError:
         raise
-    except (OSError, ValueError, UnicodeError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, struct.error) as error:
+    except zipfile.BadZipFile as error:
+        if "extra field" in str(error).lower():
+            raise ComparisonError("extra field is not permitted") from error
+        raise ComparisonError(f"unreadable or malformed comparison input: {type(error).__name__}") from error
+    except (OSError, ValueError, UnicodeError, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, struct.error) as error:
         raise ComparisonError(f"unreadable or malformed comparison input: {type(error).__name__}") from error
 
 
