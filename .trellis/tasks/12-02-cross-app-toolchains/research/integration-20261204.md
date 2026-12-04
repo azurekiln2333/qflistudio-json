@@ -1,8 +1,8 @@
 # JSON integration evidence — 2026-12-04
 
 The task remains in progress on `feat/cross-app-toolchains`, PR 2.
-Next revision 1 amendment 5 remains the authority:
-`67b384e0be946af43796852ceb920f15ee0b5c42`.
+Next revision 1 amendment 6 is the current authority:
+`b3c53351fd01cc3dd6996aa910e9bbbaa302098d`.
 This record supersedes earlier pending-status statements only where an exact
 receipt below supplies newer evidence. Historical failures keep their status.
 
@@ -116,6 +116,25 @@ logs the cleaner replacing flags `134217729` with `1` for `bin/dart` and
 not authorize weakening the classifier, modifying acquired bytes or claiming
 an accepted runtime build. A source-build route is under review.
 
+## Android host and ordinary package results
+
+At `3fcd777c9ce012505b92758a066f7be684f7d41a`, installers run `47336667225`
+passed verification (`145053685811`), all six platform jobs and the final
+package/native gate (`145065323144`). Android packaging job `145055233486`
+and OHOS packaging job `145055233295` both succeeded. The PR did not publish
+a release. This run covers the ordinary products.
+
+Runtime run `47336667814` at the same source passed the Android host job
+`145053687040`. Gradle logged `:app:testDebugUnitTest` and `BUILD SUCCESSFUL`.
+The Gradle `File` import in `1de9de3` fixed configuration. The public Android
+`Os.remove` call in `3fcd777` cleared the Kotlin compiler errors from
+`47328655055` while retaining the existing ownership check and recursion.
+Driver `145053687188`, manifest `145053686990` and producer `145053686624`
+also passed. Stage `145057090431` rejected `arm64-v8a` SDK `bin/dart` with
+`df1Pie=false`. The product/extension package job was skipped. See the
+[source-build investigation](android-source-build.md) for the recipe and
+pre-cleaner export boundaries.
+
 ## Product support-range conflict
 
 The normal Android product still emits three split APKs and an AAB, including
@@ -141,8 +160,18 @@ through the local parser. It retains ordinary split/AAB evidence and each
 surface's existing input/output limits. In particular, 2 Mi UTF-16 text is
 not interchangeable with the current adapter's 2 MiB UTF-8 admission. The
 proposal does not resolve that implementation gap or change cross-app limits.
-It is not adopted: A5 remains authoritative until Next publishes the exact
-amended design, implementation and freeze receipt.
+Next subsequently adopted the product applicability rule in amendment 6,
+commit `b3c53351fd01cc3dd6996aa910e9bbbaa302098d`. The exact design,
+implementation plan and freeze receipt blobs are respectively
+`8d87159148ffc43ff8a2d9e93023e868bcd394f1`,
+`88575bbfaa3d04c2020fc71dec1141a6c0ca446d` and
+`eb6dbb709275c87c5fcb6392c9c5f7c52b7e25aa`. The supplementary owner receipt
+is `b91bb35453c80ff8230e06beace015b331564306`, blob
+`8b1c0303077b861d245f04c0b4e5f0b79eefcc40`. The lead checked these Git
+objects and acknowledged them to Next. A47 requires actual process and
+installed ABI evidence, equality for the ordinary split/AAB deliveries and
+preservation of each surface's accepted inputs and results. The separate
+owner designs for inherited Core Format and the common JSON card remain open.
 
 ## Still-open external gates
 

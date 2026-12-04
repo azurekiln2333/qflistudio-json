@@ -21,6 +21,6 @@
   "children": [],
   "parent": null,
   "relatedFiles": [],
-  "notes": "Integration evidence: research/integration-20261204.md. Accepted Core implementation pinned at 97cad7ed. Exact-head JSON CI, product support-range decision, runtime provenance and Next device/promotion gates remain open.",
+  "notes": "Integration evidence: research/integration-20261204.md. Next A6 b3c53351 defines product applicability. Core implementation is pinned at 97cad7ed. Product routing and retained-surface evidence, runtime source provenance, exact-head CI and Next device/promotion gates remain open.",
   "meta": {}
 }
