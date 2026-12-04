@@ -1,7 +1,6 @@
 package com.azurekiln.qfli.json
 
 import android.content.Context
-import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
@@ -69,9 +68,33 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
 
     override fun onMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "resolveProductRoute" -> resolveProductRoute(call.arguments, result)
             "execute" -> execute(call.arguments, result)
             "cancel" -> cancel(call.arguments, result)
             else -> result.notImplemented()
+        }
+    }
+
+    private fun resolveProductRoute(arguments: Any?, result: MethodChannel.Result) {
+        try {
+            val args = channelMap(arguments, setOf("processAbi"))
+            val dartAbi = args["processAbi"] as? String ?: fail("bad_request")
+            synchronized(Ownership.lock) {
+                requireHost(!closed, "toolchain_unavailable")
+                requireHost(Ownership.active == null, "busy")
+                executor.execute {
+                    try {
+                        val selection = JsonProductRoute.resolve(context, dartAbi)
+                        main.post { result.success(selection.route.channelValue) }
+                    } catch (error: HostFailure) {
+                        main.post { result.error(error.code, error.message, null) }
+                    } catch (_: Exception) {
+                        main.post { result.error("abi_unsupported", "Could not read the running JSON product ABI.", null) }
+                    }
+                }
+            }
+        } catch (error: HostFailure) {
+            result.error(error.code, error.message, null)
         }
     }
 
@@ -132,7 +155,9 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
         var failure: HostFailure? = null
         try {
             checkLive(session)
-            requireHost(Build.VERSION.SDK_INT >= 29 && android.os.Process.is64Bit(), "toolchain_unavailable")
+            val selection = JsonProductRoute.resolve(context)
+            requireHost(selection.route == JsonProductRoute.SHARED, "toolchain_unavailable")
+            val abi = selection.abi
             val nativeDir = File(context.applicationInfo.nativeLibraryDir).canonicalFile
             val manifestBytes = context.assets.open("qfli-toolchain/manifest.json").use {
                 readBounded(it, MAX_MANIFEST, session)
@@ -144,7 +169,7 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
             session.declaredOutputs = validateCapabilities(manifest, capabilityBytes, session.action)
             val limits = readLimits(objectValue(manifest["limits"]))
             session.deadline = minOf(session.deadline, session.startedAt + limits.timeoutMs)
-            val abi = selectAbi(nativeDir, manifest, session)
+            verifyNativePayload(nativeDir, manifest, abi, session)
             val root = sessionDirectory(session)
             val project = mkdir(File(root, "project"))
             val output = mkdir(File(root, "output"))
@@ -485,7 +510,7 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
         return verified
     }
 
-    private fun selectAbi(nativeDir: File, manifest: Map<String, Any?>, session: Session): String {
+    private fun verifyNativePayload(nativeDir: File, manifest: Map<String, Any?>, selected: String, session: Session) {
         exactKeys(manifest, setOf("schema", "platform", "packageName", "languages", "toolchainVersion", "capabilities", "actions", "commands", "driver", "nativeFiles", "assets", "limits"))
         requireHost(number(manifest, "schema") == 1L && text(manifest, "platform") == "android", "manifest_invalid")
         requireHost(text(manifest, "packageName") == "com.azurekiln.qfli.json.toolchain", "manifest_invalid")
@@ -499,7 +524,6 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
         val seen = mutableSetOf<Pair<String, String>>()
         val executables = mutableSetOf<Pair<String, String>>()
         val abis = mutableSetOf<String>()
-        val selected = Build.SUPPORTED_ABIS.firstOrNull { it in ABIS } ?: fail("abi_unsupported", "The JSON runtime requires a supported 64-bit ABI.")
         var driverFound = false
         var vmFound = false
         for (item in records) {
@@ -529,7 +553,6 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
         requireHost(abis == ABIS && driverFound && vmFound && ABIS.all {
             (it to DRIVER) in executables && (it to VM) in executables
         }, "manifest_invalid")
-        return selected
     }
 
     private fun prepareAssets(manifest: Map<String, Any?>, abi: String, nativeDir: File, root: File, session: Session, limits: RuntimeLimits) {
