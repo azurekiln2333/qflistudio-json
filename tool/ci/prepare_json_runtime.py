@@ -852,10 +852,12 @@ def verify_compiled_inputs(record: dict, pinned: dict) -> None:
             require(CIPD_INSTANCE.fullmatch(revision) is not None, "compiled SDK dependency instance is mutable")
             require(package not in packages or packages[package] == revision, "compiled SDK dependency instance conflicts")
             packages[package] = revision
-            directory = name.split(":", 1)[0]
+            # Preserve the raw revinfo key; only the installed destination
+            # omits the single terminal slash used by SDK benchmark DEPS.
+            directory = name.split(":", 1)[0].removesuffix("/")
             require(
-                directory.startswith("sdk/") and "\\" not in directory
-                and all(part not in ("", ".", "..") for part in directory.split("/")),
+                re.fullmatch(r"sdk/[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", directory) is not None
+                and all(part not in (".", "..") for part in directory.split("/")),
                 "compiled SDK installed CIPD directory is invalid",
             )
             installed.setdefault(directory, []).append({"package": package, "instanceId": revision})

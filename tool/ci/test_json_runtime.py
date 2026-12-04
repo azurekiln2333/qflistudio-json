@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -19,6 +20,7 @@ if os.environ.get("GITHUB_ACTIONS") != "true":
     raise RuntimeError("cloud-only: runtime preparation regressions run in GitHub Actions")
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import build_json_android_sdk as sdk_builder
 import prepare_json_runtime as runtime
 import record_runtime_staging as receipt_writer
 
@@ -160,6 +162,304 @@ def deb_for(machine: int, size: int = 0, sha: str = "") -> bytes:
 def contract_manifest_rows(inventory: dict) -> list[dict]:
     """Return only the manifest ``assets.files`` rows, as §4.1 shapes them."""
     return inventory["manifestAssets"]["files"]
+
+
+class SdkCipdInventoryTests(unittest.TestCase):
+    # Exact raw directory spellings and instances from the pinned SDK DEPS.
+    BENCHMARKS = (
+        ("sdk/benchmarks/FfiBoringssl/native/out/", "dart/benchmarks/ffiboringssl",
+         "5J1bcB2JwkaympN71im8tGidV0jMgzJFRVedjnvGlOIC"),
+        ("sdk/benchmarks/FfiCall/native/out/", "dart/benchmarks/fficall",
+         "ebF5aRXKDananlaN4Y8b0bbCNHT1MnkGbWqfpCpiND4C"),
+        ("sdk/benchmarks/NativeCall/native/out/", "dart/benchmarks/nativecall",
+         "w1JKzCIHSfDNIjqnioMUPq0moCXKwX67aUfhyrvw4E0C"),
+    )
+    PREFIX = "https://chrome-infra-packages.appspot.com/"
+    INVALID_DIRECTORIES = (
+        "", "/", ".", "..", "sdk", "sdk/", "sdk/.", "sdk/..",
+        "/sdk/benchmarks/out", "//sdk/benchmarks/out", "C:/sdk/benchmarks/out",
+        "sdk//benchmarks/out/", "sdk/benchmarks/./out/", "sdk/benchmarks/../out/",
+        "sdk/benchmarks/out//", "sdk/benchmarks/out///", "sdk\\benchmarks\\out",
+        "sdk/benchmarks/out ", "sdk/benchmarks/out\t", "sdk/benchmarks/out\x00",
+        "sdk/benchmarks/out?", "sdk/benchmarks/\u00e9",
+    )
+
+    def setUp(self):
+        self.workspace = Path("hosted-sdk-checkout")
+        self.client = self.workspace / "depot_tools/.cipd_client"
+        patcher = mock.patch.object(sdk_builder, "command", return_value="")
+        self.commands = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def inventories(self):
+        resolved = {
+            directory + ":" + package: {"url": self.PREFIX + package, "rev": instance}
+            for directory, package, instance in self.BENCHMARKS
+        }
+        installed = {
+            directory.removesuffix("/"): [{"package": package, "instanceId": instance}]
+            for directory, package, instance in self.BENCHMARKS
+        }
+        return resolved, installed
+
+    def query_installed(self, resolved, installed):
+        response = {"result": {
+            directory: [{"package": row["package"], "pin": {
+                "package": row["package"], "instance_id": row["instanceId"],
+            }} for row in rows]
+            for directory, rows in installed.items()
+        }}
+        with mock.patch.object(sdk_builder, "read_json", return_value=response):
+            return sdk_builder.installed_dependencies(
+                self.client, self.workspace, resolved, "installed-before.json")
+
+    def consumer_record(self, resolved, installed):
+        pins = {
+            "schemaVersion": 1,
+            "depotTools": {
+                "repository": sdk_builder.DEPOT_REPOSITORY,
+                "revision": "1" * 40, "cipdClientVersion": "2" * 40,
+                "cipdClientSha256": "3" * 64,
+            },
+            "pythonBootstrap": copy.deepcopy(runtime.PYTHON_BOOTSTRAP),
+            "cipd": {package: instance for _, package, instance in self.BENCHMARKS},
+        }
+        record = {
+            "inputs": copy.deepcopy(pins), "sdkRevision": sdk_builder.SDK_REVISION,
+            "resolvedDependencies": {
+                "sdk": {"url": "https://dart.googlesource.com/sdk.git", "rev": sdk_builder.SDK_REVISION},
+                **copy.deepcopy(resolved),
+            },
+            "installedCipd": copy.deepcopy(installed),
+            "toolFiles": {name: {"bytes": 32, "sha256": "4" * 64} for name in runtime.BUILD_TOOL_PATHS},
+            "hostTools": {
+                "python": {"path": "/usr/bin/python3", "version": "Python 3.14.4", "bytes": 32, "sha256": "5" * 64},
+                "git": {"path": "/usr/bin/git", "version": "git version 2.53.0", "bytes": 32, "sha256": "6" * 64},
+                "pythonModules": {"schema": {
+                    "path": "depot_tools/third_party/schema/schema.py", "bytes": 32, "sha256": "7" * 64,
+                }},
+            },
+        }
+        return record, pins
+
+    def assert_only_installed_query(self):
+        self.assertEqual(self.commands.call_args_list, [mock.call(
+            [str(self.client), "installed", "-root", str(self.workspace),
+             "-json-output", str(self.workspace / "installed-before.json")], self.workspace)])
+
+    def test_real_benchmark_keys_allow_one_terminal_slash_without_rewriting_evidence(self):
+        for terminal_slash in (True, False):
+            with self.subTest(terminal_slash=terminal_slash):
+                resolved, installed = self.inventories()
+                if not terminal_slash:
+                    resolved = {
+                        directory.removesuffix("/") + ":" + package: {"url": self.PREFIX + package, "rev": instance}
+                        for directory, package, instance in self.BENCHMARKS
+                    }
+                raw = json.dumps(resolved).encode("utf-8")
+                self.commands.reset_mock()
+                self.assertEqual(self.query_installed(resolved, installed), installed)
+                self.assertEqual(json.dumps(resolved).encode("utf-8"), raw)
+                self.assertEqual(self.commands.call_args_list, [
+                    mock.call([str(self.client), "installed", "-root", str(self.workspace),
+                               "-json-output", str(self.workspace / "installed-before.json")], self.workspace),
+                    mock.call([str(self.client), "deployment-check", "-root", str(self.workspace)], self.workspace),
+                ])
+                record, pins = self.consumer_record(resolved, installed)
+                original = json.dumps(record).encode("utf-8")
+                runtime.verify_compiled_inputs(record, pins)
+                self.assertEqual(json.dumps(record).encode("utf-8"), original)
+                for directory, package, instance in self.BENCHMARKS:
+                    raw_directory = directory if terminal_slash else directory.removesuffix("/")
+                    self.assertEqual(record["resolvedDependencies"][raw_directory + ":" + package]["rev"], instance)
+                    self.assertEqual(record["installedCipd"][directory.removesuffix("/")],
+                                     [{"package": package, "instanceId": instance}])
+
+    def test_revinfo_url_conversion_keeps_all_three_raw_dependency_keys(self):
+        resolved, installed = self.inventories()
+        record, pins = self.consumer_record(resolved, installed)
+        raw = {"sdk": copy.deepcopy(record["resolvedDependencies"]["sdk"])}
+        for key, item in resolved.items():
+            raw[key] = {"url": self.PREFIX + "p/" + item["url"].removeprefix(self.PREFIX)
+                        + "/+/" + item["rev"], "rev": None}
+        original_keys = [key.encode("utf-8") for key in raw]
+        with mock.patch.object(sdk_builder, "read_json", return_value=raw):
+            result = sdk_builder.resolved_dependencies(
+                [], self.workspace, pins, "resolved-before.json")
+        self.assertEqual([key.encode("utf-8") for key in result], original_keys)
+        self.assertEqual(result, record["resolvedDependencies"])
+        self.assertEqual(self.commands.call_args_list, [mock.call(
+            ["revinfo", "--actual", "--output-json", str(self.workspace / "resolved-before.json")],
+            self.workspace)])
+
+    def test_noncanonical_resolved_directories_are_rejected_by_both_sides(self):
+        for directory in self.INVALID_DIRECTORIES:
+            with self.subTest(directory=directory):
+                resolved, installed = self.inventories()
+                original_key = next(iter(resolved))
+                item = resolved.pop(original_key)
+                resolved[directory + ":" + self.BENCHMARKS[0][1]] = item
+                self.commands.reset_mock()
+                with self.assertRaisesRegex(sdk_builder.BuildError, "resolved CIPD directory is invalid"):
+                    self.query_installed(resolved, installed)
+                self.assert_only_installed_query()
+                record, pins = self.consumer_record(resolved, installed)
+                with self.assertRaisesRegex(runtime.Blocked, "installed CIPD directory is invalid"):
+                    runtime.verify_compiled_inputs(record, pins)
+
+    def test_installed_directories_must_already_be_canonical(self):
+        for directory in (*self.INVALID_DIRECTORIES, self.BENCHMARKS[0][0]):
+            with self.subTest(directory=directory):
+                resolved, installed = self.inventories()
+                installed[directory] = installed.pop(self.BENCHMARKS[0][0].removesuffix("/"))
+                self.commands.reset_mock()
+                with self.assertRaisesRegex(sdk_builder.BuildError, "installed CIPD destination"):
+                    self.query_installed(resolved, installed)
+                self.assert_only_installed_query()
+                record, pins = self.consumer_record(resolved, installed)
+                with self.assertRaisesRegex(runtime.Blocked, "installed CIPD inventory differs"):
+                    runtime.verify_compiled_inputs(record, pins)
+
+    def test_destination_pin_extras_missing_and_duplicate_gates_stay_exact(self):
+        for change in ("wrong-destination", "extra-pin", "missing-pin", "wrong-instance",
+                       "duplicate-pin", "conflicting-installed-pin"):
+            with self.subTest(change=change):
+                resolved, installed = self.inventories()
+                directory = self.BENCHMARKS[0][0].removesuffix("/")
+                if change == "wrong-destination":
+                    installed[directory + "-wrong"] = installed.pop(directory)
+                elif change == "extra-pin":
+                    installed[directory].append({"package": "fixture/extra", "instanceId": "8" * 40})
+                elif change == "missing-pin":
+                    del installed[directory]
+                elif change == "wrong-instance":
+                    installed[directory][0]["instanceId"] = "8" * 40
+                else:
+                    duplicate = copy.deepcopy(installed[directory][0])
+                    if change == "conflicting-installed-pin":
+                        duplicate["instanceId"] = "8" * 40
+                    installed[directory].append(duplicate)
+                self.commands.reset_mock()
+                with redirect_stdout(io.StringIO()), self.assertRaises(sdk_builder.BuildError):
+                    self.query_installed(resolved, installed)
+                self.assert_only_installed_query()
+                record, pins = self.consumer_record(resolved, installed)
+                with self.assertRaisesRegex(runtime.Blocked, "installed CIPD inventory differs"):
+                    runtime.verify_compiled_inputs(record, pins)
+
+    def test_aliases_cannot_duplicate_a_canonical_directory_package(self):
+        for conflicting in (False, True):
+            with self.subTest(conflicting=conflicting):
+                resolved, installed = self.inventories()
+                directory, package, instance = self.BENCHMARKS[0]
+                resolved[directory.removesuffix("/") + ":" + package] = {
+                    "url": self.PREFIX + package, "rev": "8" * 40 if conflicting else instance,
+                }
+                self.commands.reset_mock()
+                with self.assertRaisesRegex(sdk_builder.BuildError, "package repeats in a canonical directory"):
+                    self.query_installed(resolved, installed)
+                self.assert_only_installed_query()
+                record, pins = self.consumer_record(resolved, installed)
+                with self.assertRaisesRegex(runtime.Blocked, "instance conflicts|package repeats"):
+                    runtime.verify_compiled_inputs(record, pins)
+
+    def test_distinct_packages_can_share_one_canonical_directory(self):
+        resolved, installed = self.inventories()
+        first_directory = self.BENCHMARKS[0][0].removesuffix("/")
+        second_directory, package, instance = self.BENCHMARKS[1]
+        item = resolved.pop(second_directory + ":" + package)
+        resolved[first_directory + ":" + package] = item
+        installed[first_directory].extend(installed.pop(second_directory.removesuffix("/")))
+        installed[first_directory].sort(key=lambda row: row["package"])
+        self.assertEqual(self.query_installed(resolved, installed), installed)
+        record, pins = self.consumer_record(resolved, installed)
+        runtime.verify_compiled_inputs(record, pins)
+        self.assertIn({"package": package, "instanceId": instance}, record["installedCipd"][first_directory])
+
+    def test_resolved_package_lock_still_rejects_missing_extra_or_changed_pins(self):
+        for change in ("missing", "extra", "changed"):
+            with self.subTest(change=change):
+                resolved, installed = self.inventories()
+                if change == "missing":
+                    del resolved[next(iter(resolved))]
+                elif change == "extra":
+                    resolved["sdk/extra:fixture/extra"] = {"url": self.PREFIX + "fixture/extra", "rev": "8" * 40}
+                else:
+                    resolved[next(iter(resolved))]["rev"] = "8" * 40
+                record, pins = self.consumer_record(resolved, installed)
+                with self.assertRaisesRegex(runtime.Blocked, "resolved CIPD closure differs"):
+                    runtime.verify_compiled_inputs(record, pins)
+                with mock.patch.object(sdk_builder, "read_json", return_value=record["resolvedDependencies"]):
+                    with self.assertRaisesRegex(sdk_builder.BuildError, "actual CIPD closure differs"):
+                        sdk_builder.resolved_dependencies([], self.workspace, pins, "resolved-before.json")
+
+    def test_matching_pins_do_not_bypass_deployment_integrity_failure(self):
+        resolved, installed = self.inventories()
+        failure = sdk_builder.subprocess.CalledProcessError(1, "deployment-check")
+        self.commands.side_effect = ["", failure]
+        with self.assertRaises(sdk_builder.subprocess.CalledProcessError):
+            self.query_installed(resolved, installed)
+        self.assertEqual(self.commands.call_args,
+                         mock.call([str(self.client), "deployment-check", "-root", str(self.workspace)], self.workspace))
+
+    def test_difference_diagnostic_counts_both_triple_sets_and_shows_only_first_16(self):
+        resolved = {
+            f"sdk/expected/{index:02}/:fixture/pkg/{index:02}": {
+                "url": self.PREFIX + f"fixture/pkg/{index:02}", "rev": "1" * 40,
+            } for index in range(20)
+        }
+        installed = {
+            f"sdk/actual/{index:02}": [{"package": f"fixture/pkg/{index:02}", "instanceId": "1" * 40}]
+            for index in range(20)
+        }
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(sdk_builder.BuildError, "installed CIPD pins differ"):
+            self.query_installed(resolved, installed)
+        payload = output.getvalue().strip().removeprefix("sdk-build: installed CIPD differences ")
+        self.assertLessEqual(len(payload), 4096)
+        self.assertEqual(json.loads(payload), {
+            "missingCount": 20,
+            "missing": [[f"sdk/expected/{index:02}", f"fixture/pkg/{index:02}", "1" * 40] for index in range(16)],
+            "extraCount": 20,
+            "extra": [[f"sdk/actual/{index:02}", f"fixture/pkg/{index:02}", "1" * 40] for index in range(16)],
+        })
+        self.assert_only_installed_query()
+
+    def test_difference_diagnostic_includes_changed_instances_in_both_directions(self):
+        resolved, installed = self.inventories()
+        directory, package, instance = self.BENCHMARKS[0]
+        directory = directory.removesuffix("/")
+        installed[directory][0]["instanceId"] = "8" * 40
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(sdk_builder.BuildError, "installed CIPD pins differ"):
+            self.query_installed(resolved, installed)
+        payload = output.getvalue().strip().removeprefix("sdk-build: installed CIPD differences ")
+        self.assertEqual(json.loads(payload), {
+            "missingCount": 1, "missing": [[directory, package, instance]],
+            "extraCount": 1, "extra": [[directory, package, "8" * 40]],
+        })
+        self.assert_only_installed_query()
+
+    def test_difference_diagnostic_text_keeps_its_existing_bound(self):
+        resolved, installed = self.inventories()
+        installed = {"sdk/" + "x" * 3000 + f"/{index:02}": rows
+                     for index, rows in enumerate(installed.values())}
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(sdk_builder.BuildError, "installed CIPD pins differ"):
+            self.query_installed(resolved, installed)
+        payload = output.getvalue().strip().removeprefix("sdk-build: installed CIPD differences ")
+        self.assertLessEqual(len(payload), 4096)
+        diagnostic = json.loads(payload)
+        self.assertEqual((diagnostic["missingCount"], diagnostic["extraCount"]), (3, 3))
+        expected = sorted([[directory.removesuffix("/"), package, instance]
+                           for directory, package, instance in self.BENCHMARKS])
+        actual = sorted([[directory, row["package"], row["instanceId"]]
+                         for directory, rows in installed.items() for row in rows])
+        self.assertEqual(diagnostic["missing"], expected[:len(diagnostic["missing"])])
+        self.assertEqual(diagnostic["extra"], actual[:len(diagnostic["extra"])])
+        self.assertLessEqual(len(diagnostic["missing"]), 16)
+        self.assertLessEqual(len(diagnostic["extra"]), 16)
+        self.assert_only_installed_query()
 
 
 class RuntimePreparationTests(unittest.TestCase):

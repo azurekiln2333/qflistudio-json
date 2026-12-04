@@ -254,9 +254,10 @@ def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: 
     require(isinstance(result, dict) and result, "installed CIPD state is absent")
     installed: dict[str, list[dict]] = {}
     for subdir, rows in result.items():
-        require(isinstance(subdir, str) and subdir.startswith("sdk/")
-                and ".." not in subdir.split("/") and "\\" not in subdir,
-                "installed CIPD destination is outside the SDK")
+        require(isinstance(subdir, str)
+                and re.fullmatch(r"sdk/[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", subdir) is not None
+                and all(part not in (".", "..") for part in subdir.split("/")),
+                "installed CIPD destination is outside the SDK or non-canonical")
         require(isinstance(rows, list) and rows, "empty installed CIPD row")
         installed[subdir] = []
         for row in rows:
@@ -266,31 +267,49 @@ def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: 
                     "installed CIPD pin is incomplete")
             require(row.get("package") == pin["package"], "installed CIPD name differs")
             normalized = {"package": pin["package"], "instanceId": pin["instance_id"]}
-            require(normalized not in installed[subdir], "duplicate installed CIPD pin")
+            require(not any(item["package"] == pin["package"] for item in installed[subdir]),
+                    "duplicate installed CIPD pin")
             installed[subdir].append(normalized)
         installed[subdir].sort(key=lambda item: item["package"])
     expected: dict[str, list[dict]] = {}
     prefix = "https://chrome-infra-packages.appspot.com/"
     for path, item in resolved.items():
         if isinstance(item["url"], str) and item["url"].startswith(prefix):
-            subdir = path.split(":", 1)[0]
-            expected.setdefault(subdir, []).append({
-                "package": item["url"][len(prefix):], "instanceId": item["rev"],
-            })
+            # gclient keeps the DEPS spelling in revinfo keys, but installs
+            # benchmark destinations ending in one '/' without that suffix.
+            subdir = path.split(":", 1)[0].removesuffix("/")
+            require(re.fullmatch(r"sdk/[A-Za-z0-9_+.-]+(?:/[A-Za-z0-9_+.-]+)*", subdir) is not None
+                    and all(part not in (".", "..") for part in subdir.split("/")),
+                    "resolved CIPD directory is invalid")
+            package = item["url"][len(prefix):]
+            rows = expected.setdefault(subdir, [])
+            require(not any(row["package"] == package for row in rows),
+                    "resolved CIPD package repeats in a canonical directory")
+            rows.append({"package": package, "instanceId": item["rev"]})
     for rows in expected.values():
         rows.sort(key=lambda item: item["package"])
     if installed != expected:
-        differences = {
-            "missingDirectories": sorted(set(expected) - set(installed))[:8],
-            "extraDirectories": sorted(set(installed) - set(expected))[:8],
-            "changedDirectories": [
-                {"path": path, "expected": expected[path], "installed": installed[path]}
-                for path in sorted(set(expected) & set(installed))
-                if expected[path] != installed[path]
-            ][:8],
+        expected_pins = {
+            (directory, row["package"], row["instanceId"])
+            for directory, rows in expected.items() for row in rows
         }
-        print("sdk-build: installed CIPD differences "
-              + json.dumps(differences, sort_keys=True)[:4096], flush=True)
+        installed_pins = {
+            (directory, row["package"], row["instanceId"])
+            for directory, rows in installed.items() for row in rows
+        }
+        missing = sorted(expected_pins - installed_pins)
+        extra = sorted(installed_pins - expected_pins)
+        differences = {
+            "missingCount": len(missing), "missing": missing[:16],
+            "extraCount": len(extra), "extra": extra[:16],
+        }
+        diagnostic = json.dumps(differences, sort_keys=True)
+        while len(diagnostic) > 4096:
+            # Keep full triples and both totals even when paths are long.
+            sample = "missing" if len(differences["missing"]) >= len(differences["extra"]) else "extra"
+            differences[sample].pop()
+            diagnostic = json.dumps(differences, sort_keys=True)
+        print("sdk-build: installed CIPD differences " + diagnostic, flush=True)
     require(installed == expected, "installed CIPD pins differ from resolved locked dependencies")
     command([str(client), "deployment-check", "-root", str(workspace)], workspace)
     return installed
