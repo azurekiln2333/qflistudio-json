@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cloud-only byte comparison of two exact APKs and one final staged runtime.
+"""Cloud-only byte comparison of product APKs, a universal extension and a stage.
 
 This independent, standard-library check reads ZIPs without extracting them.
 It is internal comparison evidence, not a runtime build receipt, an installed
@@ -14,6 +14,12 @@ under every ABI and path, even when they collide with the Git exemption.
 Every controlled asset, including any profile file and the manifest's embedded
 profile, must match the very same stage verbatim.
 
+With --product-abi, pass a normal split or repeat --product-apk for a targeted
+base/configuration set. Product APKs must supply every common and selected-ABI
+file exactly once. Ordinary splits can also carry the other ABI's staged SDK
+data in base assets; every such file present is compared. The extension must
+supply the complete two-ABI inventory for every comparison.
+
 CLI output is a new file outside the repository and stage. GitHub Actions only:
   python tool/ci/compare_json_toolchain_payloads.py \
     --product-apk PRODUCT.apk --extension-apk EXTENSION.apk \
@@ -25,6 +31,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import ExitStack
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -67,6 +74,7 @@ PRODUCT_ONLY_NATIVE_PATHS = frozenset({
 })
 NATIVE_NAME = re.compile(r"lib[A-Za-z0-9][A-Za-z0-9+._-]{0,119}\.so\Z")
 MAX_APK_BYTES = 3 * 1024**3
+MAX_PRODUCT_APKS = 32
 MAX_MEMBER_BYTES = 512 * 1024**2
 MAX_APK_UNCOMPRESSED_BYTES = 6 * 1024**3
 MAX_STAGE_BYTES = 4 * 1024**3
@@ -393,66 +401,136 @@ def _identity(source_sha: str, run_id: str, run_attempt: str) -> None:
         require(os.environ.get(key) == value, f"comparison identity differs from {key}")
 
 
+@dataclass
+class _Apk:
+    path: Path
+    stream: BinaryIO
+    fingerprint: tuple
+    archive: zipfile.ZipFile
+    files: dict[str, zipfile.ZipInfo]
+    sha256: str
+
+    def record(self) -> dict:
+        return {"file": self.path.name, "size": self.fingerprint[4], "sha256": self.sha256}
+
+
 def compare_payloads(
-    product_apk: Path,
+    product_apk: Path | list[Path] | tuple[Path, ...],
     extension_apk: Path,
     runtime_root: Path,
     *,
     source_sha: str,
     run_id: str,
     run_attempt: str,
+    product_abi: str | None = None,
 ) -> dict:
-    """Return internal three-way equality evidence, or raise ComparisonError."""
+    """Compare a universal product APK or the selected ABI of one product set."""
     _identity(source_sha, run_id, run_attempt)
     try:
         root = _no_links(Path(runtime_root))
-        return _compare(Path(product_apk), Path(extension_apk), root, source_sha, run_id, run_attempt)
+        paths = product_apk if isinstance(product_apk, (list, tuple)) else [product_apk]
+        require(0 < len(paths) <= MAX_PRODUCT_APKS, "product APK count exceeds the bound or is empty")
+        require(product_abi is None or product_abi in ABIS, "unsupported selected product ABI")
+        require(len(paths) == 1 or product_abi is not None, "multiple product APKs require a selected product ABI")
+        return _compare([Path(path) for path in paths], Path(extension_apk), root, source_sha, run_id, run_attempt, product_abi)
     except ComparisonError:
         raise
     except (OSError, ValueError, UnicodeError, zipfile.BadZipFile, zipfile.LargeZipFile, zlib.error, EOFError, RuntimeError, struct.error) as error:
         raise ComparisonError(f"unreadable or malformed comparison input: {type(error).__name__}") from error
 
 
-def _compare(product_apk: Path, extension_apk: Path, runtime_root: Path, source_sha: str, run_id: str, run_attempt: str) -> dict:
+def _open_apks(stack: ExitStack, paths: list[Path]) -> list[_Apk]:
+    # Apply the existing per-product ZIP budgets to the entire selected set.
+    sizes = entries = directory_bytes = expanded = 0
+    apks = []
+    identities = set()
+    for path in paths:
+        stream, fingerprint = _open_regular(stack, path)
+        require(fingerprint[:2] not in identities, "APK set contains duplicate input files")
+        identities.add(fingerprint[:2])
+        sizes += fingerprint[4]
+        require(fingerprint[4] > 0 and sizes <= MAX_APK_BYTES, "APK size is empty or exceeds the bound for the set")
+        end = _zip_end(stream, fingerprint[4])
+        entries += end[0]
+        directory_bytes += end[2]
+        require(entries <= MAX_ENTRIES and directory_bytes <= MAX_DIRECTORY_BYTES, "APK set ZIP directory exceeds the bound")
+        archive = stack.enter_context(zipfile.ZipFile(stream, "r"))
+        files = _index(archive, stream, end)
+        expanded += sum(member.file_size for member in files.values())
+        require(expanded <= MAX_APK_UNCOMPRESSED_BYTES, "APK set expanded byte total exceeds the bound")
+        apks.append(_Apk(path, stream, fingerprint, archive, files, _digest(stream)))
+    return apks
+
+
+def _product_members(products: list[_Apk], names: set[str], native_names: set[str], abi: str | None) -> dict[str, int]:
+    """Map every product-controlled file to its unique supplying APK."""
+    required = names
+    allowed = names
+    parents = set()
+    if abi is not None:
+        allowed = {name for name in names if not name.startswith("lib/") or name.startswith(f"lib/{abi}/")}
+        data = f"{ASSET_ROOT}/data/"
+        required = {name for name in allowed if not name.startswith(data) or name.startswith(f"{data}{abi}/")}
+        for name in allowed:
+            parts = name.split("/")
+            parents.update("/".join(parts[:i]) for i in range(1, len(parts)))
+
+    suppliers = {}
+    for index, apk in enumerate(products):
+        if abi is not None:
+            for info in apk.archive.infolist():
+                name = info.filename.rstrip("/")
+                if not info.is_dir():
+                    require(name not in parents, "product APK file shadows a controlled directory")
+                    require(not name.startswith("lib/") or name.startswith(f"lib/{abi}/"), "product APK contains a foreign ABI native member")
+                # ZIPs may omit directory entries. Check implicit ancestors too.
+                directory = name if info.is_dir() else name.rpartition("/")[0]
+                while directory:
+                    require(directory not in allowed, "product APK directory shadows a controlled file")
+                    directory = directory.rpartition("/")[0]
+        for name in apk.files:
+            if _controlled(name, native_names, extension=False):
+                require(name not in suppliers, "duplicate controlled member across product APKs")
+                suppliers[name] = index
+    missing = required - suppliers.keys()
+    extra = suppliers.keys() - allowed
+    require(not missing and not extra, f"product controlled payload set differs (missing={len(missing)}, extra={len(extra)})")
+    return suppliers
+
+
+def _compare(product_paths: list[Path], extension_apk: Path, runtime_root: Path, source_sha: str, run_id: str, run_attempt: str, product_abi: str | None) -> dict:
     expected = _stage(runtime_root)
     names = set(expected)
     native_names = {name.rsplit("/", 1)[-1] for name in names if name.startswith("lib/")}
     rows = []
-    apk_records = {}
     with ExitStack() as stack:
-        streams = []
-        archives = []
-        indexes = []
-        fingerprints = []
-        for label, path in (("product", product_apk), ("extension", extension_apk)):
-            stream, fingerprint = _open_regular(stack, path)
-            require(0 < fingerprint[4] <= MAX_APK_BYTES, "APK size is empty or exceeds the bound")
-            end = _zip_end(stream, fingerprint[4])
-            archive = stack.enter_context(zipfile.ZipFile(stream, "r"))
-            index = _index(archive, stream, end)
-            controlled = {name for name in index if _controlled(name, native_names, extension=label == "extension")}
-            require(controlled == names, f"{label} controlled payload set differs (missing={len(names - controlled)}, extra={len(controlled - names)})")
-            streams.append(stream)
-            archives.append(archive)
-            indexes.append(index)
-            fingerprints.append(fingerprint)
-            apk_records[label] = {"file": path.name, "size": fingerprint[4], "sha256": _digest(stream)}
-        require(fingerprints[0][:2] != fingerprints[1][:2], "product and extension must be distinct input files")
+        products = _open_apks(stack, product_paths)
+        require(len({apk.sha256 for apk in products}) == len(products), "product APK set contains duplicate APK bytes")
+        suppliers = _product_members(products, names, native_names, product_abi)
+        extension = _open_apks(stack, [extension_apk])[0]
+        for apk in products:
+            require(apk.fingerprint[:2] != extension.fingerprint[:2], "product and extension must be distinct input files")
+        controlled = {name for name in extension.files if _controlled(name, native_names, extension=True)}
+        require(controlled == names, f"extension controlled payload set differs (missing={len(names - controlled)}, extra={len(controlled - names)})")
         for name in sorted(expected):
             path, staged_fingerprint = expected[name]
-            for index in indexes:
-                require(index[name].file_size == staged_fingerprint[4], f"controlled member size differs: {name}")
+            archives = [extension]
+            if name in suppliers:
+                archives.append(products[suppliers[name]])
             with ExitStack() as members:
                 staged, fingerprint = _open_regular(members, path)
                 require(fingerprint == staged_fingerprint, "staged payload changed before comparison")
-                product = members.enter_context(archives[0].open(indexes[0][name]))
-                extension = members.enter_context(archives[1].open(indexes[1][name]))
-                digests = [hashlib.sha256(), hashlib.sha256(), hashlib.sha256()]
+                streams = [staged]
+                for apk in archives:
+                    member = apk.files[name]
+                    require(member.file_size == staged_fingerprint[4], f"controlled member size differs: {name}")
+                    streams.append(members.enter_context(apk.archive.open(member)))
+                digest = hashlib.sha256()
                 count = 0
                 first = True
                 while True:
-                    blocks = [stream.read(CHUNK_BYTES) for stream in (staged, product, extension)]
-                    require(blocks[0] == blocks[1] == blocks[2], f"controlled payload bytes differ: {name}")
+                    blocks = [stream.read(CHUNK_BYTES) for stream in streams]
+                    require(all(block == blocks[0] for block in blocks[1:]), f"controlled payload bytes differ: {name}")
                     if not blocks[0]:
                         break
                     if first:
@@ -463,30 +541,27 @@ def _compare(product_apk: Path, extension_apk: Path, runtime_root: Path, source_
                         first = False
                     count += len(blocks[0])
                     require(count <= staged_fingerprint[4], "controlled stream exceeds its declared size")
-                    for digest, block in zip(digests, blocks):
-                        digest.update(block)
-                hashes = [digest.hexdigest() for digest in digests]
-                require(count == staged_fingerprint[4] and len(set(hashes)) == 1, "controlled payload size or SHA-256 differs")
+                    digest.update(blocks[0])
+                require(count == staged_fingerprint[4], "controlled payload size differs")
                 _unchanged(path, staged, fingerprint)
             rows.append({
                 "path": name,
                 "stagePath": path.relative_to(runtime_root).as_posix(),
                 "size": count,
-                "sha256": hashes[0],
+                "sha256": digest.hexdigest(),
             })
         require(_stage(runtime_root) == expected, "staged payload tree changed during comparison")
-        for index, (label, path) in enumerate((("product", product_apk), ("extension", extension_apk))):
-            require(_digest(streams[index]) == apk_records[label]["sha256"], "APK bytes changed during comparison")
-            _unchanged(path, streams[index], fingerprints[index])
+        for apk in (*products, extension):
+            require(_digest(apk.stream) == apk.sha256, "APK bytes changed during comparison")
+            _unchanged(apk.path, apk.stream, apk.fingerprint)
     inventory = json.dumps(rows, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode("ascii")
-    return {
+    evidence = {
         "kind": "internal-json-toolchain-payload-comparison",
         "sourceSha": source_sha,
         "runId": run_id,
         "runAttempt": run_attempt,
         "abis": list(ABIS),
-        "productApk": apk_records["product"],
-        "extensionApk": apk_records["extension"],
+        "extensionApk": extension.record(),
         "stagedControlledTreeSha256": hashlib.sha256(inventory).hexdigest(),
         "controlledFileCount": len(rows),
         "controlledBytes": sum(row["size"] for row in rows),
@@ -500,6 +575,15 @@ def _compare(product_apk: Path, extension_apk: Path, runtime_root: Path, source_
         },
         "limits": "ZIP32 stored/deflated members; controlled bytes only. No signature, package identity, native execution, full ELF or provenance qualification.",
     }
+    if product_abi is None:
+        evidence["productApk"] = products[0].record()
+    else:
+        evidence["productAbi"] = product_abi
+        evidence["productApks"] = [apk.record() for apk in products]
+        evidence["comparison"] = "complete-stage-and-extension-with-selected-product-abi"
+        for row in rows:
+            row["productApkIndex"] = suppliers.get(row["path"])
+    return evidence
 
 
 def _output_path(path: Path) -> Path:
@@ -512,7 +596,8 @@ def _output_path(path: Path) -> Path:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--product-apk", required=True, type=Path)
+    parser.add_argument("--product-apk", required=True, type=Path, action="append")
+    parser.add_argument("--product-abi", choices=ABIS)
     parser.add_argument("--extension-apk", required=True, type=Path)
     parser.add_argument("--runtime-root", required=True, type=Path)
     parser.add_argument("--source-sha", required=True)
@@ -528,7 +613,7 @@ def main(argv: list[str] | None = None) -> int:
         )
         evidence = compare_payloads(
             args.product_apk, args.extension_apk, args.runtime_root,
-            source_sha=args.source_sha, run_id=args.run_id, run_attempt=args.run_attempt,
+            source_sha=args.source_sha, run_id=args.run_id, run_attempt=args.run_attempt, product_abi=args.product_abi,
         )
         encoded = json.dumps(evidence, ensure_ascii=True, sort_keys=True, indent=2) + "\n"
         with output.open("x", encoding="utf-8", newline="\n") as stream:

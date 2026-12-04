@@ -166,6 +166,192 @@ class PayloadComparisonTests(unittest.TestCase):
     def blocked(self, pattern=None):
         return self.assertRaisesRegex(comparator.ComparisonError, pattern or ".+")
 
+    def product_parts(self, abi):
+        # Android puts common assets in the base. Native files can move to an
+        # ABI config; each APK has its own unrelated manifest and resource IDs.
+        base = {"AndroidManifest.xml": b"base manifest", "resources.arsc": b"base resources"}
+        config = {"AndroidManifest.xml": b"config manifest", "resources.arsc": b"config resources"}
+        for path, payload in self.payloads.items():
+            if path.startswith(f"lib/{abi}/"):
+                config[path] = payload
+            elif path.startswith(ASSETS):
+                if not path.startswith(ASSETS + "data/") or path.startswith(f"{ASSETS}data/{abi}/"):
+                    base[path] = payload
+        config[f"lib/{abi}/libqfli_git.so"] = b"separately verified product plugin"
+        config[f"lib/{abi}/libapp.so"] = b"Flutter code"
+        return base, config
+
+    def selected(self, paths, abi):
+        return comparator.compare_payloads(
+            paths, self.extension, self.stage, source_sha=SHA, run_id=RUN,
+            run_attempt=ATTEMPT, product_abi=abi,
+        )
+
+    def test_selected_normal_split_and_targeted_set_bind_actual_apks_and_member_suppliers(self):
+        universal = self.compare()
+        config_apk = self.root / "config.apk"
+        for abi in ("arm64-v8a", "x86_64"):
+            base, config = self.product_parts(abi)
+            for paths in ([self.product], [self.product, config_apk]):
+                with self.subTest(abi=abi, count=len(paths)):
+                    if len(paths) == 1:
+                        write_zip(self.product, {**base, **config})
+                    else:
+                        write_zip(self.product, base)
+                        write_zip(config_apk, config, compression=zipfile.ZIP_DEFLATED)
+                    result = self.selected(paths, abi)
+                    self.assertEqual(result["productAbi"], abi)
+                    self.assertNotIn("productApk", result)
+                    self.assertEqual(result["productApks"], [{
+                        "file": path.name, "size": path.stat().st_size, "sha256": sha256(path.read_bytes()),
+                    } for path in paths])
+                    self.assertEqual(result["extensionApk"], universal["extensionApk"])
+                    self.assertEqual(result["stagedControlledTreeSha256"], universal["stagedControlledTreeSha256"])
+                    self.assertEqual(result["claims"], universal["claims"])
+                    self.assertEqual(result["controlledFileCount"], len(self.payloads))
+                    self.assertEqual({row["path"] for row in result["files"]}, set(self.payloads))
+                    for row in result["files"]:
+                        name = row["path"]
+                        self.assertEqual(row["sha256"], sha256(self.payloads[name]))
+                        if name in config:
+                            expected = len(paths) - 1
+                        elif name in base:
+                            expected = 0
+                        else:
+                            expected = None
+                        self.assertEqual(row["productApkIndex"], expected)
+
+    def test_selected_set_requires_common_worker_sdk_and_native_members(self):
+        abi = "arm64-v8a"
+        base, config = self.product_parts(abi)
+        for name in (
+            ASSETS + "manifest.json", ASSETS + "profiles/android.json", ASSETS + "worker/empty.dat",
+            ASSETS + "worker/toolchain/json_worker.dart", ASSETS + "data/arm64-v8a/dart-sdk/lib/core/core.dart",
+            "lib/arm64-v8a/libqfli_dartvm.so", "lib/arm64-v8a/libdependency.so",
+        ):
+            with self.subTest(name=name):
+                rows = {**base, **config}
+                del rows[name]
+                write_zip(self.product, rows)
+                with self.blocked("product controlled payload set differs"):
+                    self.selected(self.product, abi)
+
+    def test_selected_set_rejects_cross_apk_duplicates_and_file_directory_shadowing(self):
+        base, config = self.product_parts("x86_64")
+        config_apk = self.root / "config.apk"
+        name = ASSETS + "manifest.json"
+        write_zip(self.product, base)
+        for extra, message in (
+            ([member(name, base[name])], "duplicate controlled member"),
+            ([member(name, b"different bytes")], "duplicate controlled member"),
+            ([member("assets", b"file masks base assets")], "shadows a controlled directory"),
+            ([member(name + "/", b"", mode=stat.S_IFDIR | 0o755)], "shadows a controlled file"),
+            ([member(name + "/nested", b"file masks base manifest")], "shadows a controlled file"),
+        ):
+            with self.subTest(message=message):
+                write_zip(config_apk, config, extra=extra)
+                with self.blocked(message):
+                    self.selected([self.product, config_apk], "x86_64")
+
+    def test_selected_set_forbids_foreign_native_libs_and_compares_all_packaged_assets(self):
+        base, config = self.product_parts("arm64-v8a")
+        data = ASSETS + "data/x86_64/dart-sdk/version"
+        rows = {**base, **config, data: self.payloads[data]}
+        write_zip(self.product, rows)
+        evidence = self.selected(self.product, "arm64-v8a")
+        self.assertEqual(next(row for row in evidence["files"] if row["path"] == data)["productApkIndex"], 0)
+        for name in ("lib/x86_64/libqfli_dartvm.so", "lib/armeabi-v7a/libqfli_git.so", "lib/x86_64/libflutter.so"):
+            with self.subTest(name=name):
+                write_zip(self.product, {**rows, name: b"foreign"})
+                with self.blocked("foreign ABI"):
+                    self.selected(self.product, "arm64-v8a")
+        for name in (data, ASSETS + "worker/toolchain/json_worker.dart", "lib/arm64-v8a/libdependency.so"):
+            with self.subTest(name=name):
+                write_zip(self.product, {**rows, name: rows[name][:-1] + b"!"})
+                with self.blocked("controlled payload bytes differ"):
+                    self.selected(self.product, "arm64-v8a")
+        write_zip(self.product, {**rows, ASSETS + "data/x86_64/dart-sdk/injected": b"extra data"})
+        with self.blocked("product controlled payload set differs"):
+            self.selected(self.product, "arm64-v8a")
+
+    def test_selected_arm64_comparison_still_refuses_broken_universal_x64_extension(self):
+        base, config = self.product_parts("arm64-v8a")
+        write_zip(self.product, {**base, **config})
+        for name in ("lib/x86_64/libqfli_toolchain.so", ASSETS + "data/x86_64/dart-sdk/version"):
+            for operation in ("missing", "changed"):
+                with self.subTest(name=name, operation=operation):
+                    rows = dict(self.payloads)
+                    if operation == "missing":
+                        del rows[name]
+                    else:
+                        rows[name] = rows[name][:-1] + b"!"
+                    write_zip(self.extension, rows)
+                    with self.blocked("extension controlled payload set differs|controlled payload bytes differ"):
+                        self.selected(self.product, "arm64-v8a")
+
+    def test_selected_set_rejects_aliases_even_when_no_controlled_member_is_repeated(self):
+        base, config = self.product_parts("x86_64")
+        write_zip(self.product, {**base, **config})
+        extra = self.root / "language.apk"
+        copy = self.root / "other-language.apk"
+        write_zip(extra, {"resources.arsc": b"localization"})
+        copy.write_bytes(extra.read_bytes())
+        for other in (extra, copy):
+            with self.subTest(other=other):
+                with self.blocked("duplicate"):
+                    self.selected([self.product, extra, other], "x86_64")
+        with self.blocked("multiple product APKs require"):
+            self.selected([self.product, extra], None)
+        with self.blocked("unsupported selected"):
+            self.selected(self.product, "armeabi-v7a")
+
+    def test_selected_set_shares_count_zip_size_directory_and_expansion_bounds(self):
+        base, config = self.product_parts("arm64-v8a")
+        # Fillers put the combined product above the universal extension in
+        # every dimension, so an aggregate-only failure can be distinguished.
+        for i in range(40):
+            base[f"assets/base-{i}.bin"] = b"B" * 64
+            config[f"assets/config-{i}.bin"] = b"C" * 64
+        config_apk = self.root / "config.apk"
+        write_zip(self.product, base)
+        write_zip(config_apk, config)
+        paths = [self.product, config_apk]
+        zip_sizes = [path.stat().st_size for path in paths]
+        entries = [len(rows) for rows in (base, config)]
+        expanded = [sum(map(len, rows.values())) for rows in (base, config)]
+        directories = []
+        for path in paths:
+            blob = path.read_bytes()
+            directories.append(struct.unpack_from("<I", blob, blob.rindex(b"PK\x05\x06") + 12)[0])
+        for constant, limit, error in (
+            ("MAX_PRODUCT_APKS", 1, "product APK count"),
+            ("MAX_APK_BYTES", sum(zip_sizes) - 1, "bound for the set"),
+            ("MAX_ENTRIES", sum(entries) - 1, "set ZIP directory"),
+            ("MAX_DIRECTORY_BYTES", sum(directories) - 1, "set ZIP directory"),
+            ("MAX_APK_UNCOMPRESSED_BYTES", sum(expanded) - 1, "set expanded byte"),
+        ):
+            with self.subTest(constant=constant), mock.patch.object(comparator, constant, limit):
+                with self.blocked(error):
+                    self.selected(paths, "arm64-v8a")
+
+    def test_cli_selected_set_accepts_repeated_product_apk_only_with_abi(self):
+        base, config = self.product_parts("x86_64")
+        config_apk = self.root / "split_config.x86_64.apk"
+        output = self.root / "selected.json"
+        write_zip(self.product, base)
+        write_zip(config_apk, config)
+        args = [
+            "--product-apk", str(self.product), "--product-apk", str(config_apk),
+            "--extension-apk", str(self.extension), "--runtime-root", str(self.stage),
+            "--source-sha", SHA, "--run-id", RUN, "--run-attempt", ATTEMPT, "--output", str(output),
+        ]
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(comparator.main(args), 2)
+        self.assertFalse(output.exists())
+        with redirect_stdout(io.StringIO()):
+            self.assertEqual(comparator.main([*args, "--product-abi", "x86_64"]), 0)
+        self.assertEqual(json.loads(output.read_text(encoding="utf-8")), self.selected([self.product, config_apk], "x86_64"))
+
     def test_exact_three_way_bytes_and_internal_run_binding(self):
         evidence = self.compare()
         self.assertEqual(evidence["sourceSha"], SHA)
