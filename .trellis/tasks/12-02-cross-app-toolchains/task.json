@@ -16,11 +16,11 @@
   "base_branch": "main",
   "worktree_path": null,
   "commit": null,
-  "pr_url": null,
+  "pr_url": "https://github.com/azurekiln2333/qflistudio-json/pull/2",
   "subtasks": [],
   "children": [],
   "parent": null,
   "relatedFiles": [],
-  "notes": "",
+  "notes": "Integration evidence: research/integration-20261204.md. Accepted Core implementation pinned at 97cad7ed. Exact-head JSON CI, product support-range decision, runtime provenance and Next device/promotion gates remain open.",
   "meta": {}
 }
