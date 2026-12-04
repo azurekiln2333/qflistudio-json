@@ -784,10 +784,8 @@ internal class JsonWorkerHost(context: Context) : MethodChannel.MethodCallHandle
         requireHost(info.st_uid == android.os.Process.myUid(), "payload_integrity")
         if (OsConstants.S_ISDIR(info.st_mode)) {
             for (child in file.listFiles() ?: fail("internal", "Could not list JSON session.")) removeOwned(child)
-            Os.rmdir(file.path)
-        } else {
-            Os.unlink(file.path)
         }
+        Os.remove(file.path)
     }
 
     internal fun readBounded(input: InputStream, maximum: Int, session: Session?): ByteArray {
