@@ -4,6 +4,47 @@ Date: 2026-12-04. Task: `12-02-cross-app-toolchains`, JSON PR 2.
 Status: **source-only READY for the input handoff, not build-qualified**.
 Owner: research only. The lead owns lock changes, implementation, commits and CI.
 
+## Hosted bootstrap correction
+
+The initial tuple below is historical. Run `47382081527` at JSON
+`55d7d321cf58052d39501c066da38a29efe9ffd2`, ARM64 job `145217131874`,
+measured Python `3.14.4` in the pinned image. Its executable SHA-256 was
+`52e0a13e60a981d8c4b6478be2ba5176f69da07948a056bf49cf6f077e30cb41`.
+At `2026-12-04T17:08:51Z`, old depot `gclient_utils.py:16` failed to import
+`pipes`. Dependency sync and SDK compilation did not start.
+
+The reviewed replacement changes only the three `depotTools` identity fields:
+
+- Revision: `2eb244887ed0a8863c7fa5ac2f118cb767c78dc4`.
+- CIPD client instance: `lCuaUknLFAJhrFwS5IUgSe-_UdgUAc6wczmcK0Ao9jAC`.
+- Raw executable SHA-256: `7296d878d6ef509e59838769b79b29d7cc76a4a97f0678c5376ac26190924ec7`.
+
+Official Gitiles tree `aab45f3829fa290921ed050bdf15aca761e7a601` uses
+`shlex.quote` and `ast.Constant`. Startup imports the vendored schema,
+colorama and repo modules, including an empty `repo/__init__.py`. It requires
+the image's `lzma`, `ctypes` and `enum.StrEnum`. The current import probe and
+module inventory must verify these actual dependencies on the hosted runner.
+It has no startup requirement for `httplib2` or separately installed wheels.
+
+Official CIPD metadata binds the instance to package SHA-256
+`942b9a5249cb140261ac5c12e4852049efbf51d81401ceb073399c2b4028f630`,
+distinct from the raw executable digest. Selector
+`git_revision:43615ea9acdcc6c1c213c5c7a30a568fdeb7c3dc` belongs to
+`infra/infra`, whose LUCI gitlink is
+`3a05b9437e30d94dc2a107c1a3448cd8b50bc537`. Its `installed` result retains
+the subdirectory/row/pin shape, and `deployment-check` uses integrity checking
+with dry-run behavior. Candidate gclient retains CIPD instance URLs with
+`rev: null`; the existing normalizer handles them.
+
+Two independent source reviews found no required helper/schema adjustment.
+The SDK 21-package map, image/config digests, system Python route, no-install
+policy, import probe and installed-byte verification remain required. This
+replacement is a source-reviewed input correction awaiting hosted execution.
+
+The same run's x64 job `145217131487` stopped earlier because the log label
+`sdk-build-x86_64` contained an underscore. Commit `4cf9f1d` corrected that
+label and the selected-ABI comparison label without changing ABI arguments.
+
 ## 1. Result and immediate helper handoff
 
 The proposed source freeze has a full depot_tools revision, a content-addressed

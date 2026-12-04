@@ -2,9 +2,9 @@
   "schemaVersion": 1,
   "depotTools": {
     "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
-    "revision": "580b4ff3f5cd0dcaa2eacda28cefe0f45320e8f7",
-    "cipdClientVersion": "PjmQ-niu5HymjDPWvIfQ2jtyIOSdHsIJ63PU7Gl4MLkC",
-    "cipdClientSha256": "341314febc2b0e447914a20a3b845eb5052957451b30ed27b6221e8ddf9e0ed0"
+    "revision": "2eb244887ed0a8863c7fa5ac2f118cb767c78dc4",
+    "cipdClientVersion": "lCuaUknLFAJhrFwS5IUgSe-_UdgUAc6wczmcK0Ao9jAC",
+    "cipdClientSha256": "7296d878d6ef509e59838769b79b29d7cc76a4a97f0678c5376ac26190924ec7"
   },
   "pythonBootstrap": {
     "kind": "container-system-python",
