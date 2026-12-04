@@ -22,7 +22,7 @@ from pathlib import Path, PurePosixPath
 from urllib.parse import unquote, urljoin, urlparse
 from ohos_packages import app_payload, inspect_hap, inspect_pair
 
-CORE = "8e031313ffc8d531c5a6b4d131f721f35da04c86"
+CORE = "97cad7ed134f6f9f3f1dae00a1a4a51586b4a524"
 PLUGIN = "697291a27818612ae9dc53d83d4f99fa5887908e"
 NATIVE_SOURCE = "194a6c9dd70873a472e441b67875766541572372"
 NATIVE_RUN = "44863517943"
