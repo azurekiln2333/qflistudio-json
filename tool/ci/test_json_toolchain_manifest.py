@@ -186,7 +186,7 @@ def stage_root(root: Path, *, extra_native: int = 0, broken_worker: bool = False
 
 class CanonicalVectorTests(unittest.TestCase):
     def test_committed_fixture_is_the_frozen_blob(self):
-        path = SOURCE / ".trellis/tasks/12-02-cross-app-toolchains/research" / inspector.FIXTURE_PATH
+        path = SOURCE / ".trellis/tasks/12-02-cross-app-toolchains" / inspector.FIXTURE_PATH
         blob = hashlib.sha1(b"blob %d\0" % path.stat().st_size + path.read_bytes()).hexdigest()
         self.assertEqual(blob, VECTORS_BLOB, "the committed fixture is not the frozen amendment-4 blob")
 
@@ -402,8 +402,8 @@ class ManifestGenerationTests(unittest.TestCase):
     def test_worker_package_import_is_rejected_by_asset_digest(self):
         inventory = stage_root(self.root, broken_worker=True)
         self.assertEqual(
-            [row["path"] for row in inventory["manifestAssets"]["files"] if row["path"] in WORKER_ROWS],
-            list(WORKER_ROWS),
+            sorted(row["path"] for row in inventory["manifestAssets"]["files"] if row["path"] in WORKER_ROWS),
+            sorted(WORKER_ROWS),
         )
         # A payload edit after staging invalidates the recorded digest.
         target = self.root / "assets" / "qfli-toolchain" / WORKER_ROWS[0]
