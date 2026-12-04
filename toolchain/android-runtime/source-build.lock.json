@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "depotTools": {
+    "repository": "https://chromium.googlesource.com/chromium/tools/depot_tools.git",
+    "revision": "580b4ff3f5cd0dcaa2eacda28cefe0f45320e8f7",
+    "cipdClientVersion": "PjmQ-niu5HymjDPWvIfQ2jtyIOSdHsIJ63PU7Gl4MLkC",
+    "cipdClientSha256": "341314febc2b0e447914a20a3b845eb5052957451b30ed27b6221e8ddf9e0ed0"
+  },
+  "pythonBootstrap": {
+    "kind": "container-system-python",
+    "python": "/usr/bin/python3",
+    "vpythonBypass": "manually managed python not supported by chrome operations",
+    "allowPackageInstall": false
+  },
+  "cipd": {
+    "dart/dart-sdk/linux-amd64": "cjOu39I5utH713xhwp4cLiNfKByAvQBEtnEmNJcscDwC",
+    "fuchsia/third_party/clang/linux-amd64": "I8zOVJIhHp_XANhQs53amuyD0Nt62509rQfIumVlK6YC",
+    "gn/gn/linux-amd64": "WPLm1l6tc78v9Ncph0yQSihbTL8fAv-8_X6BJ6zvv9sC",
+    "infra/3pp/tools/ninja/linux-amd64": "YUD4fWqXb4Xz0OauVp4OjmQvyyXPNg2dQoW6_V9DtPUC",
+    "flutter/android/sdk/all/linux-amd64": "lQr1hdyY6txjFQIkaYN2tVikSMX-Mf49GPC4d7eEvisC",
+    "flutter/java/openjdk/linux-amd64": "j3W8fvLNPi6k8FEbn14S7SjI3Su4yHvcN1igIyH_2rMC",
+    "fuchsia/third_party/sysroot/linux": "dCkoVcYlgGIP_pmR61ZMIrSDgdrV81BtxcPeTRuyqlUC",
+    "fuchsia/third_party/sysroot/focal": "dC5Qr0E5Hq8_JCzvUNm1PcMFH726epp4jn2htrigwtYC",
+    "dart/third_party/d8/linux-amd64": "9RUcSXNcyiLeqDBoO36o2dtCUglQg0Z6MEhQNcCwVnAC",
+    "dart/third_party/d8/linux-arm64": "lUtVwd1mAK1_3BEydhuwwgRTH6JLVGfOqV7bqTzs50kC",
+    "dart/third_party/d8/mac-amd64": "XInZ1Q0h0BcNtc3IQqdvJP-5hyMvCletEWXnCujorYUC",
+    "dart/third_party/d8/mac-arm64": "81ymC2jGlulT30c0QS4N13eCAq0PRl2NBSTqhozcTw0C",
+    "dart/third_party/d8/windows-amd64": "VdT3DsnKoM0eUxeDBRRf12B_LPAKiDgZL4eF2mgn4ZYC",
+    "dart/third_party/flutter/devtools": "w9koUBFf29GtnkYryyuWo28_UYx0_bgIa00NTq2MHKoC",
+    "dart/third_party/co19": "TL8LKDllWdgwRGRHU2e695ohOdfc2yfc3UySOdI3caYC",
+    "infra/3pp/tools/gsutil": "YWnaBbFtJChB6VY8U3NGRUc5SVMUDNIigQd0c6a37xYC",
+    "infra/rbe/client/linux-amd64": "RIgZbzyrfxCef-d3UAlcDQJywjWlod0R5NRaMJ9op88C",
+    "dart/cfe/benchmark_data": "3lGik1IK8Qnq7Jmbn9dwFwNcXGThI7y3VpRauVw3A5AC",
+    "dart/benchmarks/ffiboringssl": "5J1bcB2JwkaympN71im8tGidV0jMgzJFRVedjnvGlOIC",
+    "dart/benchmarks/fficall": "ebF5aRXKDananlaN4Y8b0bbCNHT1MnkGbWqfpCpiND4C",
+    "dart/benchmarks/nativecall": "w1JKzCIHSfDNIjqnioMUPq0moCXKwX67aUfhyrvw4E0C"
+  }
+}
