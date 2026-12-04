@@ -1,0 +1,252 @@
+name: JSON shared Android runtime
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/json-toolchain-runtime.yml
+      - tool/ci/prepare_json_runtime.py
+      - tool/ci/test_json_runtime.py
+      - tool/ci/test_json_driver.py
+      - tool/ci/compare_json_toolchain_payloads.py
+      - tool/ci/test_json_toolchain_payloads.py
+      - tool/ci/package_json_toolchain.py
+      - tool/ci/generate_json_toolchain_manifest.py
+      - tool/ci/test_json_toolchain_manifest.py
+      - .trellis/tasks/12-02-cross-app-toolchains/research/capability-canonical-vectors.json
+      - toolchain/android-runtime/runtime.lock.json
+      - toolchain/json_worker.dart
+      - lib/json/json_workbench.dart
+      - lib/json/json_toolchain_adapter.dart
+      - toolchain/android-runtime/**
+      - toolchain/capabilities.json
+      - android/toolchain/**
+      - android/app/src/main/kotlin/com/example/qflistudio/c/**
+      - android/app/src/test/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/json-toolchain-runtime.yml
+      - tool/ci/prepare_json_runtime.py
+      - tool/ci/test_json_runtime.py
+      - tool/ci/test_json_driver.py
+      - tool/ci/compare_json_toolchain_payloads.py
+      - tool/ci/test_json_toolchain_payloads.py
+      - tool/ci/package_json_toolchain.py
+      - tool/ci/generate_json_toolchain_manifest.py
+      - tool/ci/test_json_toolchain_manifest.py
+      - .trellis/tasks/12-02-cross-app-toolchains/research/capability-canonical-vectors.json
+      - toolchain/android-runtime/runtime.lock.json
+      - toolchain/json_worker.dart
+      - lib/json/json_workbench.dart
+      - lib/json/json_toolchain_adapter.dart
+      - toolchain/capabilities.json
+      - android/toolchain/**
+      - android/app/src/main/kotlin/com/example/qflistudio/c/**
+      - android/app/src/test/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: json-runtime-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  RUNTIME_REPOSITORY: azurekiln2333/qflistudio-dart
+  RUNTIME_RELEASE_TAG: native-sdk-inputs-3.13.5
+  # Revision-1 source claim values for the generated documents. They are not a
+  # published version; the lead's release flow owns the real version token.
+  QFLI_TOOLCHAIN_VERSION: 0.0.0-source-claim
+  QFLI_TOOLCHAIN_REVISION: '1'
+
+jobs:
+  producer-tests:
+    name: Runtime producer source regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject Python syntax errors in the producer
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py runtime-syntax -- python -m compileall -q tool/ci/prepare_json_runtime.py tool/ci/record_runtime_staging.py tool/ci/test_json_runtime.py tool/ci/test_json_driver.py
+      - name: Run the runtime producer regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py runtime-tests -- python -m unittest discover -s tool/ci -p 'test_json_runtime.py' -v
+
+  driver-tests:
+    name: Native driver source regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Configures and builds in RUNNER_TEMP. The driver refuses to configure
+      # outside GitHub Actions and the tests write nothing into the source tree.
+      - name: Build the real driver and run its hosted regressions
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          export PYTHONPATH="$GITHUB_WORKSPACE"
+          python "$GITHUB_WORKSPACE/tool/ci/run_logged.py" driver-tests -- \
+            python -m unittest discover -v -s "$GITHUB_WORKSPACE/tool/ci" -p 'test_json_driver.py'
+
+  manifest-tests:
+    name: Manifest, capability and canonical-vector regressions
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Reject Python syntax errors in the generator and the gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py manifest-syntax -- python -m compileall -q tool/ci/package_json_toolchain.py tool/ci/generate_json_toolchain_manifest.py tool/ci/test_json_toolchain_manifest.py
+      - name: Execute the frozen canonical vectors
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py canonical-vectors -- python tool/ci/package_json_toolchain.py --self-test
+      - name: Run the manifest and capability regressions
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python "$GITHUB_WORKSPACE/tool/ci/run_logged.py" manifest-tests -- \
+            python -m unittest discover -v -s "$GITHUB_WORKSPACE/tool/ci" -p 'test_json_toolchain_manifest.py'
+      - name: Run the APK payload comparator regressions
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          python "$GITHUB_WORKSPACE/tool/ci/run_logged.py" payload-comparator-tests -- \
+            python -m unittest discover -v -s "$GITHUB_WORKSPACE/tool/ci" -p 'test_json_toolchain_payloads.py'
+
+  stage-runtime:
+    name: Stage locked runtime and worker for both ABIs
+    needs: [producer-tests, manifest-tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare hosted Android native toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${JAVA_HOME_17_X64:-}"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk_root" && test -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          export ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root"
+          "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" \
+            'platforms;android-29' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "$sdk_root/cmake/3.22.1/bin" >> "$GITHUB_PATH"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Build both Android driver ABIs into the staging input
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          source="$GITHUB_WORKSPACE/toolchain/android-runtime"
+          root="$RUNNER_TEMP/json-driver-root"
+          for abi in arm64-v8a x86_64; do
+            build="$RUNNER_TEMP/json-driver-build-$abi"
+            cmake -S "$source" -B "$build" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DANDROID_ABI="$abi" -DANDROID_PLATFORM=android-29 \
+              -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake"
+            cmake --build "$build" --parallel 2
+            cmake --install "$build" --prefix "$root/$abi"
+          done
+      - name: Acquire the exact locked Termux packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/locked"
+          gh release download "$RUNTIME_RELEASE_TAG" \
+            --repo "$RUNTIME_REPOSITORY" \
+            --pattern 'dart_3.13.5_aarch64.deb' \
+            --pattern 'dart_3.13.5_x86_64.deb' \
+            --dir "$RUNNER_TEMP/locked"
+          ls -l "$RUNNER_TEMP/locked"
+      - name: Stage the runtime into an empty output tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/json-runtime"
+          python tool/ci/run_logged.py runtime-prepare -- python tool/ci/prepare_json_runtime.py \
+            --arm64-deb "$RUNNER_TEMP/locked/dart_3.13.5_aarch64.deb" \
+            --x64-deb "$RUNNER_TEMP/locked/dart_3.13.5_x86_64.deb" \
+            --app-dir . \
+            --output-dir "$RUNNER_TEMP/json-runtime" \
+            --stage-dir "$RUNNER_TEMP/json-runtime-stage" \
+            --driver-root "$RUNNER_TEMP/json-driver-root"
+      - name: Record run-bound staging evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tool/ci/record_runtime_staging.py --output-dir "$RUNNER_TEMP/json-runtime"
+      - name: Verify staged checksums before upload
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/json-runtime"
+          sha256sum --check SHA256SUMS
+      - name: Generate the capability claim and installed manifest
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        run: |
+          set -euo pipefail
+          python tool/ci/run_logged.py manifest-generate -- python tool/ci/generate_json_toolchain_manifest.py \
+            --runtime-inventory "$RUNNER_TEMP/json-runtime/runtime-inventory.json" \
+            --runtime-root "$RUNNER_TEMP/json-runtime" \
+            --version "${QFLI_TOOLCHAIN_VERSION}" \
+            --assets-version "${QFLI_TOOLCHAIN_VERSION}" \
+            --revision "${QFLI_TOOLCHAIN_REVISION}" \
+            --output "$RUNNER_TEMP/json-runtime/assets/qfli-toolchain" \
+            --report "$RUNNER_TEMP/json-toolchain-manifest-report.json"
+          cat "$RUNNER_TEMP/json-toolchain-manifest-report.json"
+      - name: Re-record run-bound evidence over the generated documents
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -f "$RUNNER_TEMP/json-runtime/SHA256SUMS"
+          python tool/ci/record_runtime_staging.py --output-dir "$RUNNER_TEMP/json-runtime"
+          cd "$RUNNER_TEMP/json-runtime"
+          sha256sum --check SHA256SUMS
+      - name: Staged runtime transport (14 days, not a qualified runtime)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: json-runtime-staged-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/json-runtime/
+          retention-days: 14
+          if-no-files-found: error
