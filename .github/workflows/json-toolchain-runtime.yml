@@ -250,3 +250,93 @@ jobs:
           path: ${{ runner.temp }}/json-runtime/
           retention-days: 14
           if-no-files-found: error
+
+  package-evidence:
+    name: Build product and extension from one staged runtime
+    needs: stage-runtime
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/app-setup
+        with:
+          flutter-version: 3.50.0
+          flutter-commit: ab2912035e160d9cad6306df307576da6128ebdb
+          core-ref: 8e031313ffc8d531c5a6b4d131f721f35da04c86
+      - name: Prepare hosted Android SDK tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "${JAVA_HOME_17_X64:-}"
+          export JAVA_HOME="$JAVA_HOME_17_X64"
+          export PATH="$JAVA_HOME/bin:$PATH"
+          sdk_root="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-}}"
+          test -n "$sdk_root" && test -x "$sdk_root/cmdline-tools/latest/bin/sdkmanager"
+          export ANDROID_HOME="$sdk_root" ANDROID_SDK_ROOT="$sdk_root"
+          "$sdk_root/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$sdk_root" \
+            'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358' 'cmake;3.22.1'
+          echo "ANDROID_HOME=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$sdk_root" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$sdk_root/ndk/28.2.13676358" >> "$GITHUB_ENV"
+          echo "$JAVA_HOME/bin" >> "$GITHUB_PATH"
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: json-runtime-staged-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/json-runtime
+      - name: Verify staged runtime transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/json-runtime"
+          sha256sum --check SHA256SUMS
+      - name: Run Android host unit tests
+        working-directory: android
+        shell: bash
+        run: gradle --no-daemon :app:testDebugUnitTest
+      - name: Build standalone extension APK from the staged runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --project-dir android/toolchain \
+            -PruntimeRoot="$RUNNER_TEMP/json-runtime" \
+            -PjsonToolchainVersion=0.0.0-source-claim \
+            -PjsonToolchainVersionCode=1 \
+            :extension:assembleRelease
+      - name: Build product APK with the same staged runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          export GRADLE_OPTS="-PjsonSharedWorker=true -PruntimeRoot=$RUNNER_TEMP/json-runtime ${GRADLE_OPTS:-}"
+          flutter build apk --release --no-pub --target-platform android-arm64,android-x64
+      - name: Inspect extension package and compare controlled bytes
+        shell: bash
+        env:
+          GITHUB_ACTIONS: 'true'
+        run: |
+          set -euo pipefail
+          extension="android/toolchain/extension/build/outputs/apk/release/qfli-toolchain-json-0.0.0-source-claim-android-arm64-x64.apk"
+          product="android/app/build/outputs/apk/release/app-release.apk"
+          python tool/ci/run_logged.py package-evidence -- \
+          python tool/ci/package_json_toolchain.py --apk "$extension" \
+              --runtime-root "$RUNNER_TEMP/json-runtime" \
+              --expected-version 0.0.0-source-claim --expected-long-version-code 1 \
+              --signing-state debug \
+              --report "$RUNNER_TEMP/json-extension-package-report.json"
+          python tool/ci/run_logged.py payload-comparison -- \
+            python tool/ci/compare_json_toolchain_payloads.py \
+              --product-apk "$product" --extension-apk "$extension" \
+              --runtime-root "$RUNNER_TEMP/json-runtime" \
+              --source-sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" \
+              --run-attempt "$GITHUB_RUN_ATTEMPT" \
+              --output "$RUNNER_TEMP/json-payload-comparison.json"
+      - name: Upload package evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: json-package-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/json-extension-package-report.json
+            ${{ runner.temp }}/json-payload-comparison.json
+          retention-days: 14
+          if-no-files-found: error
