@@ -216,8 +216,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python tool/ci/run_logged.py flutter-apks -- flutter build apk --release --no-pub --split-per-abi --target-platform android-arm,android-arm64,android-x64
-          python tool/ci/run_logged.py flutter-aab -- flutter build appbundle --release --no-pub --target-platform android-arm,android-arm64,android-x64
+          python tool/ci/run_logged.py flutter-apks -- python tool/ci/retry_android_maven.py -- flutter build apk --release --no-pub --split-per-abi --target-platform android-arm,android-arm64,android-x64
+          python tool/ci/run_logged.py flutter-aab -- python tool/ci/retry_android_maven.py -- flutter build appbundle --release --no-pub --target-platform android-arm,android-arm64,android-x64
       - name: Create real distribution containers preserving payload metadata
         working-directory: qflistudio
         shell: bash

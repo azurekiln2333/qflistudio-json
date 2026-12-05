@@ -281,7 +281,7 @@ jobs:
       - name: Run Android host unit tests without the staged JSON runtime
         working-directory: qflistudio/android
         shell: bash
-        run: ./gradlew --no-daemon -PjsonSharedWorker=false :app:testDebugUnitTest
+        run: python ../tool/ci/retry_android_maven.py -- ./gradlew --no-daemon -PjsonSharedWorker=false :app:testDebugUnitTest
 
   build-android-sdk:
     name: Compile the pinned Dart SDK (${{ matrix.abi }})
