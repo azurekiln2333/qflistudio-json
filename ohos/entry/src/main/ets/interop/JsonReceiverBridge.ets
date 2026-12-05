@@ -52,8 +52,9 @@ export class JsonReceiverBridge {
         if (typeof path !== 'string' || !validateRelativePath(path) || !(content instanceof Uint8Array)) {
           throw new Error('payload_integrity');
         }
-        // Dart admits finite codelength/64-bit ranges; ArkTS numbers are IEEE
-        // doubles, so a fractional or negative length never consumes budget.
+        // The decoded entry budget is 256 KiB in total and 64 entries at
+        // most. Each length must be a whole number that still fits it, so a
+        // fractional or negative length never consumes budget.
         const length = content.length as number;
         if (!Number.isSafeInteger(length) || length < 0 || length > 262144 - size) {
           throw new Error('payload_too_large');
