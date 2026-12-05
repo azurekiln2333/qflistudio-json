@@ -145,6 +145,23 @@ Until one of them is approved, every downstream gate stays blocked: runtime
 staging, product-versus-extension package comparison, both-ABI package evidence
 and the A47 device vectors.
 
+## Maven transport retry budget in the same run
+
+Commit `6a5446251809334e078bb2275f4dd711d8423c92` raises the bounded Maven
+Central 429 budget from 3 attempts over 45 s to 5 attempts over 195 s in
+`tool/ci/retry_android_maven.py`. The strict classifier is unchanged, so only
+the budget grew.
+
+Installers [run 47556669377](https://github.com/azurekiln2333/qflistudio-json/actions/runs/47556669377)
+succeeded with all eight executed jobs green. Job `145788385899` ran
+`packaging-tests`; all 18 `AndroidMavenRetryTests` reported `ok`.
+
+The host job `145788386010` now passes after failing on HTTP 429 at the prior
+head. It completed `:app:testDebugUnitTest` with `BUILD SUCCESSFUL in 3m 3s` on
+its first Gradle attempt and logged no retry line. The run therefore proves the
+change is non-breaking. It does not exercise attempts 4 and 5, so the wider
+budget stays covered only by the unit regressions.
+
 ## Execution boundary
 
 All facts above come from `gh` log reads of hosted jobs and from committed
