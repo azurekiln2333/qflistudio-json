@@ -1,0 +1,46 @@
+name: CIPD sysroot archive evidence
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/cipd-sysroot-evidence.yml
+      - tool/ci/inspect_cipd_sysroot_archive.py
+      - tool/ci/test_cipd_sysroot_archive.py
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/cipd-sysroot-evidence.yml
+      - tool/ci/inspect_cipd_sysroot_archive.py
+      - tool/ci/test_cipd_sysroot_archive.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cipd-sysroot-evidence-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  archive-evidence:
+    name: Authenticate the pinned sysroot archive and inspect link entries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      PYTHONPYCACHEPREFIX: ${{ runner.temp }}/cipd-evidence-pycache
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the archive inspector and run focused regressions
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m compileall -q tool/ci/inspect_cipd_sysroot_archive.py tool/ci/test_cipd_sysroot_archive.py
+          python -m unittest discover -s tool/ci -p 'test_cipd_sysroot_archive.py' -v
+      - name: Record original archive evidence without deployment or extraction
+        shell: bash
+        run: |
+          set -euo pipefail
+          python tool/ci/inspect_cipd_sysroot_archive.py
