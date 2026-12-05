@@ -1,16 +1,40 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:qfli_studio_core/services/studio_profile.dart';
 
+import 'json_shared_execution.dart';
+import 'json_toolchain_adapter.dart';
 import 'json_tools.dart';
 import 'json_workbench.dart';
 
 /// Product-owned editor with local diagnostics, source navigation and output.
 class JsonDocumentPage extends StatefulWidget {
-  const JsonDocumentPage({super.key, required this.request});
+  const JsonDocumentPage({super.key, required this.request})
+    : _sharedValidationTaskFactory = null,
+      _usesSharedProduct = null,
+      _formatTaskFactory = null;
+
+  @visibleForTesting
+  const JsonDocumentPage.withSharedValidationTaskFactory({
+    super.key,
+    required this.request,
+    required JsonSharedTask Function(Uint8List sourceBytes)
+    sharedValidationTaskFactory,
+    JsonOperationTask Function(String source)? formatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
+  }) : _sharedValidationTaskFactory = sharedValidationTaskFactory,
+       _usesSharedProduct = usesSharedProduct,
+       _formatTaskFactory = formatTaskFactory;
+
   final DocumentToolRequest request;
+  final JsonSharedTask Function(Uint8List sourceBytes)?
+  _sharedValidationTaskFactory;
+  final JsonOperationTask Function(String source)? _formatTaskFactory;
+  final Future<bool> Function()? _usesSharedProduct;
   @override
   State<JsonDocumentPage> createState() => _JsonDocumentPageState();
 }
@@ -28,8 +52,21 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
   bool _checking = true;
   bool _discard = false;
   JsonOperationTask? _transformTask;
+  Future<void>? _transformCleanup;
+  JsonSharedTask? _manualValidationTask;
+  Future<void>? _manualCleanup;
+  bool _selectingManualRoute = false;
+  int _manualGeneration = 0;
+  bool _closing = false;
   String _query = '';
   bool get _dirty => _source.text != _saved;
+  bool get _busy =>
+      _selectingManualRoute ||
+      _manualValidationTask != null ||
+      _transformTask != null;
+  bool get _usesSharedValidation =>
+      widget._sharedValidationTaskFactory != null ||
+      JsonSharedExecution.isSupportedPlatform;
 
   @override
   void initState() {
@@ -46,6 +83,9 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
     _lastObservedSource = _source.text;
     _debounce?.cancel();
     _generation++;
+    _manualGeneration++;
+    final manualTask = _manualValidationTask;
+    if (manualTask != null) unawaited(_finishManualValidation(manualTask));
     _source.problemOffset = null;
     setState(() {
       _checking = true;
@@ -61,33 +101,182 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
     _debounce?.cancel();
     final source = _source.text;
     final generation = ++_generation;
-    final inspection = await compute(JsonWorkbench.inspect, source);
-    if (!mounted || generation != _generation) return;
-    setState(() {
-      _inspection = inspection;
-      _checking = false;
-      _source.lastValidatedSource = source;
-      _source.problemOffset = inspection.valid
-          ? null
-          : inspection.problems.first.offset;
-      if (log) {
-        _output.add(
-          '${TimeOfDay.now().format(context)}  ${inspection.valid ? '校验通过：${inspection.nodes.length} 个节点' : inspection.problems.join('\n')}',
-        );
-        if (_output.length > 100) _output.removeAt(0);
+    try {
+      final inspection = await compute(JsonWorkbench.inspect, source);
+      if (!mounted || _closing || generation != _generation) return;
+      setState(() {
+        _inspection = inspection;
+        _checking = false;
+        _source.lastValidatedSource = source;
+        _source.problemOffset = inspection.valid
+            ? null
+            : inspection.problems.first.offset;
+        if (log) {
+          _appendOutput(
+            inspection.valid
+                ? '校验通过：${inspection.nodes.length} 个节点'
+                : inspection.problems.join('\n'),
+          );
+        }
+      });
+    } on Object catch (error) {
+      if (!mounted || _closing || generation != _generation) return;
+      setState(() {
+        _checking = false;
+        _appendOutput(_errorMessage(error));
+      });
+    }
+  }
+
+  void _appendOutput(String message) {
+    _output.add('${TimeOfDay.now().format(context)}  $message');
+    if (_output.length > 100) _output.removeAt(0);
+  }
+
+  Future<void> _validateManually() async {
+    if (_busy || _closing) return;
+    final factory = widget._sharedValidationTaskFactory;
+    if (!_usesSharedValidation) {
+      return _validate(log: true);
+    }
+    final source = _source.text;
+    final generation = ++_manualGeneration;
+    JsonSharedTask? task;
+    try {
+      setState(() => _selectingManualRoute = true);
+      final resolveRoute = widget._usesSharedProduct;
+      final shared = (factory != null && resolveRoute == null) ||
+          await (resolveRoute ?? JsonSharedExecution.usesSharedProduct)();
+      if (!mounted || _closing || generation != _manualGeneration) return;
+      if (!shared) {
+        await _validate(log: true);
+        return;
       }
-    });
+      final bytes = Uint8List.fromList(utf8.encode(source));
+      task = factory?.call(bytes) ??
+          JsonSharedExecution.start(
+            action: JsonToolchainAction.validate,
+            sourceBytes: bytes,
+          );
+      setState(() {
+        _selectingManualRoute = false;
+        _manualValidationTask = task;
+      });
+      final result = await task.result;
+      if (!mounted || _closing || generation != _manualGeneration) return;
+      final String message;
+      if (result.succeeded) {
+        // Node counts and structure belong to the editor inspection. Only the
+        // shared result above establishes this manual operation's validity.
+        final inspection = await compute(JsonWorkbench.inspect, source);
+        if (!mounted || _closing || generation != _manualGeneration) return;
+        message = '校验通过：${inspection.nodes.length} 个节点';
+      } else if (result.problems.isNotEmpty) {
+        message = result.problems
+            .map(
+              (problem) =>
+                  '第 ${problem.line} 行，第 ${problem.column} 列：${problem.message}',
+            )
+            .join('\n');
+      } else {
+        message = result.diagnosticText;
+      }
+      setState(() => _appendOutput(message));
+    } on Object catch (error) {
+      if (!mounted || _closing || generation != _manualGeneration) return;
+      // A failed stop is recorded by the cleanup observer below.
+      if (error is! JsonSharedException || error.code != 'stop_unconfirmed') {
+        setState(() => _appendOutput(_errorMessage(error)));
+      }
+    } finally {
+      if (task == null && _selectingManualRoute && mounted && !_closing) {
+        setState(() => _selectingManualRoute = false);
+      }
+      if (task != null) await _finishManualValidation(task);
+    }
+  }
+
+  Future<void> _finishManualValidation(JsonSharedTask task) {
+    if (!identical(_manualValidationTask, task)) return Future<void>.value();
+    return _manualCleanup ??= _observeManualCleanup(task);
+  }
+
+  Future<void> _observeManualCleanup(JsonSharedTask task) async {
+    try {
+      await task.cancel();
+      if (!identical(_manualValidationTask, task)) return;
+      if (mounted && !_closing) {
+        setState(() {
+          _manualValidationTask = null;
+          _manualCleanup = null;
+        });
+      } else {
+        _manualValidationTask = null;
+        _manualCleanup = null;
+      }
+    } on Object catch (error, stack) {
+      // Keep the task busy if the host cannot prove that the worker stopped.
+      _reportCleanupFailure(error, stack);
+    }
+  }
+
+  String _errorMessage(Object error) =>
+      error is FormatException ? error.message.toString() : error.toString();
+
+  void _reportCleanupFailure(Object error, StackTrace stack) {
+    if (mounted && !_closing) {
+      setState(() => _appendOutput(_errorMessage(error)));
+    } else {
+      FlutterError.reportError(
+        FlutterErrorDetails(
+          exception: error,
+          stack: stack,
+          library: 'JSON document',
+          context: ErrorDescription('while stopping a JSON document worker'),
+        ),
+      );
+    }
+  }
+
+  Future<void> _finishTransform(JsonOperationTask task) {
+    if (!identical(_transformTask, task)) return Future<void>.value();
+    return _transformCleanup ??= _observeTransformCleanup(task);
+  }
+
+  Future<void> _observeTransformCleanup(JsonOperationTask task) async {
+    try {
+      await task.cancel();
+      if (!identical(_transformTask, task)) return;
+      if (mounted && !_closing) {
+        setState(() {
+          _transformTask = null;
+          _transformCleanup = null;
+        });
+      } else {
+        _transformTask = null;
+        _transformCleanup = null;
+      }
+    } on Object catch (error, stack) {
+      // The result can settle before cancellation proves the worker stopped.
+      // Retain this task and the admission gate when cleanup is unconfirmed.
+      _reportCleanupFailure(error, stack);
+    }
   }
 
   Future<void> _transform(JsonOperation operation) async {
-    if (widget.request.readOnly || _transformTask != null) return;
+    if (widget.request.readOnly || _busy || _closing) return;
     final source = _source.text;
-    final task = JsonOperationTask(operation, source);
-    setState(() => _transformTask = task);
+    final generation = _manualGeneration;
+    JsonOperationTask? task;
     try {
+      task = operation == JsonOperation.format
+          ? widget._formatTaskFactory?.call(source) ??
+                JsonOperationTask(operation, source)
+          : JsonOperationTask(operation, source);
+      setState(() => _transformTask = task);
       final output = await task.result;
-      if (!mounted) return;
-      if (_source.text != source) {
+      if (!mounted || _closing) return;
+      if (generation != _manualGeneration || _source.text != source) {
         ScaffoldMessenger.of(
           context,
         ).showSnackBar(const SnackBar(content: Text('文档已更新，请重新执行')));
@@ -97,14 +286,22 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
         text: output,
         selection: const TextSelection.collapsed(offset: 0),
       );
-    } on FormatException catch (error) {
-      if (!mounted) return;
+    } on Object catch (error) {
+      if (!mounted || _closing) return;
+      if (generation != _manualGeneration || _source.text != source) {
+        ScaffoldMessenger.of(
+          context,
+        ).showSnackBar(const SnackBar(content: Text('文档已更新，请重新执行')));
+        return;
+      }
       ScaffoldMessenger.of(
         context,
-      ).showSnackBar(SnackBar(content: Text(error.message)));
-      await _validate(log: true);
+      ).showSnackBar(SnackBar(content: Text(_errorMessage(error))));
+      await _validate(
+        log: !_usesSharedValidation && widget._formatTaskFactory == null,
+      );
     } finally {
-      if (mounted) setState(() => _transformTask = null);
+      if (task != null) await _finishTransform(task);
     }
   }
 
@@ -165,8 +362,13 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
 
   @override
   void dispose() {
+    _closing = true;
     _generation++;
-    _transformTask?.cancel();
+    _manualGeneration++;
+    final manualTask = _manualValidationTask;
+    if (manualTask != null) unawaited(_finishManualValidation(manualTask));
+    final transformTask = _transformTask;
+    if (transformTask != null) unawaited(_finishTransform(transformTask));
     _debounce?.cancel();
     _source.removeListener(_changed);
     _source.dispose();
@@ -217,20 +419,18 @@ class _JsonDocumentPageState extends State<JsonDocumentPage> {
                       ),
                       const SizedBox(width: 8),
                       TextButton.icon(
-                        onPressed: () => _validate(log: true),
+                        onPressed: _busy ? null : _validateManually,
                         icon: const Icon(Icons.rule),
                         label: const Text('校验'),
                       ),
                       TextButton(
-                        onPressed:
-                            widget.request.readOnly || _transformTask != null
+                        onPressed: widget.request.readOnly || _busy
                             ? null
                             : () => _transform(JsonOperation.format),
                         child: const Text('格式化'),
                       ),
                       TextButton(
-                        onPressed:
-                            widget.request.readOnly || _transformTask != null
+                        onPressed: widget.request.readOnly || _busy
                             ? null
                             : () => _transform(JsonOperation.sort),
                         child: const Text('键排序'),

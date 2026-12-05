@@ -39,6 +39,12 @@ contents, exact-run provenance, and the central release manifest.
   and signing limitation in the owning Trellis task or development record.
 - Keep pull-request checks green before merge. After pushes to `main`, inspect
   every workflow for the final main SHA.
+- If a gate requires the current run attempt, rerun all its producer jobs in
+  that attempt. Rerunning only a failed platform leaves successful platforms'
+  earlier-attempt artifacts in the same run. `all_six_gate.py` must reject that
+  mixture; do not rewrite build facts or relax its identity comparison.
+- Read [Android SDK input checks](../backend/android-sdk-inputs.md) before
+  changing CIPD deployment checks or their failure diagnostics.
 
 For package-specific acceptance and limitations, follow
 [`../backend/unsigned-packages.md`](../backend/unsigned-packages.md).

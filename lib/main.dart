@@ -13,6 +13,7 @@ import 'package:qfli_studio_core/store/settings_store.dart';
 import 'content/json_content_repository.dart';
 import 'json/json_analyzer.dart';
 import 'json/json_document_page.dart';
+import 'json/json_ohos_toolchain_bridge.dart';
 import 'json/json_runner.dart';
 import 'json/json_tools.dart';
 import 'json/json_verification_page.dart';
@@ -48,6 +49,7 @@ Widget buildJsonDocument(DocumentToolRequest request) =>
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  await JsonOhosToolchainBridge.install();
 
   // 在 runApp 之前定档。
   StudioProfile.current = jsonProfile;

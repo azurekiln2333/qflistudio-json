@@ -1,0 +1,153 @@
+{
+  "schemaVersion": 1,
+  "language": "json",
+  "applicationId": "com.azurekiln.qfli.json.toolchain",
+  "driver": {
+    "file": "libqfli_toolchain.so",
+    "source": "toolchain/android-runtime/driver.cc",
+    "build": "toolchain/android-runtime/CMakeLists.txt",
+    "kind": "pie",
+    "ndk": "28.2.13676358",
+    "cmake": "3.22.1",
+    "abis": ["arm64-v8a", "x86_64"],
+    "installLayout": "<driverRoot>/<abi>",
+    "noticeFiles": ["PicoSHA2-LICENSE", "nlohmann-json-LICENSE.MIT"]
+  },
+  "runtime": {
+    "engine": "dart-3.13.5",
+    "sdkVersion": "3.13.5",
+    "source": {
+      "repository": "dart-lang/sdk",
+      "revision": "04bcd1036cdc799ac6564988f159ee454d42c822",
+      "revisionKind": "commit",
+      "tag": "3.13.5",
+      "tagObject": "309cd0cc059b000c61a6a839c61f8b9cdbf93910",
+      "archiveSha256": "2da077bf89f3a14ae5a741728549371d87013265df49b8cace6475bd9ffc59e3"
+    },
+    "acquisition": {
+      "producer": "termux",
+      "recipeRepository": "termux/termux-packages",
+      "recipeCommit": "d0f94da1e578a0c9550a84d408bc8ed0003882ec",
+      "recipePath": "packages/dart/build.sh",
+      "recipeSha256": "5aeec239aefe2010eef1d6c0120069642e43694f987d06728f762a303fd75e2e",
+      "binaryProducer": {
+        "kind": "existing-build",
+        "repository": "termux/termux-packages",
+        "revision": "36575536133",
+        "revisionKind": "workflow-run-id",
+        "commit": "1b6180296c5b6c302f8c9bc9e1ed0b1e6f865c80"
+      },
+      "buildCommand": "./tools/build.py --no-rbe --arch ${arch} --mode release --os android create_sdk",
+      "upstreamBuildsRunInThisRepository": false,
+      "performedInThisRun": "download, locked size and SHA-256 verification, and staging only",
+      "buildFlags": {
+        "mode": "release",
+        "gnIsDebug": false,
+        "gnIsRelease": true,
+        "dartRuntimeMode": "develop",
+        "product": false,
+        "excludeKernelService": false,
+        "kernelServiceEmbedded": true,
+        "platformDillEmbedded": true,
+        "icuEmbedded": true,
+        "strip": "dartvm_stripped_binary"
+      },
+      "packages": {
+        "arm64-v8a": {
+          "filename": "dart_3.13.5_aarch64.deb",
+          "arch": "aarch64",
+          "url": "https://github.com/azurekiln2333/qflistudio-dart/releases/download/native-sdk-inputs-3.13.5/dart_3.13.5_aarch64.deb",
+          "size": 96044396,
+          "sha256": "430f2daab52d5b6b8c08f80a2f12a370f959f671a0943399d15c9f8c01709163"
+        },
+        "x86_64": {
+          "filename": "dart_3.13.5_x86_64.deb",
+          "arch": "x86_64",
+          "url": "https://github.com/azurekiln2333/qflistudio-dart/releases/download/native-sdk-inputs-3.13.5/dart_3.13.5_x86_64.deb",
+          "size": 137226804,
+          "sha256": "5efd7777afcc7697d093f0d4c9cc4a87c8722cebf6c30e6a44a2be5c64be1872"
+        }
+      }
+    },
+    "layout": {
+      "packagedSdkRoot": "assets/qfli-toolchain/data/<abi>/dart-sdk",
+      "materializedSdkRoot": "<assetsRoot>/dart-sdk",
+      "vmFile": "jniLibs/<abi>/libqfli_dartvm.so",
+      "packagedWorkerRoot": "assets/qfli-toolchain/worker",
+      "materializedWorkerRoot": "<assetsRoot>/worker",
+      "workerEntry": "worker/toolchain/json_worker.dart",
+      "dataRowPath": "dart-sdk/<sdk-relative>",
+      "workerRowPath": "worker/<worker-relative>",
+      "artifactId": "formatted-document",
+      "artifactIdNote": "The fixed formatted-document identity names the worker's only output artifact. The driver also publishes json-diagnostics with type diagnostics from the frozen worker stdout. Both decoded ids match the amendment-4 opaque token rule and remain identities, never paths, URIs or shell fragments.",
+      "destinationNote": "Packaged data/<abi>/ and worker/ bytes materialize at their manifest path: data rows keep path dart-sdk/..., worker rows keep path worker/.... The host installs only the selected ABI layout.",
+      "artifactRowPathNote": "A data or worker row carries no standalone artifact path. The 4.1 File source.assetPath is the APK member under assets/qfli-toolchain/ plus the packaged member path. Collapsing all ELF stage names onto jniLibs/<abi>/ is an inventory label only and is not materializable."
+    },
+    "env": {
+      "DART_SDK": "<assetsRoot>/dart-sdk",
+      "QFLI_DART_SDK": "<assetsRoot>/dart-sdk",
+      "TMPDIR": "<session tmp>",
+      "LD_LIBRARY_PATH": "<nativeLibraryDir>",
+      "HOME": "<session home>",
+      "PATH": "<leased alias bin>",
+      "LANG": "C.UTF-8",
+      "LC_ALL": "C.UTF-8"
+    },
+    "argv": [
+      "--disable-dart-dev",
+      "<assetsRoot>/worker/toolchain/json_worker.dart",
+      "--action",
+      "<validate|format>",
+      "--output-dir",
+      "<session owned empty directory>"
+    ],
+    "layoutLinks": [],
+    "requiredFiles": [
+      "bin/dartvm",
+      "bin/dart",
+      "bin/dartaotruntime",
+      "lib/core/core.dart",
+      "lib/_internal/vm_platform.dill",
+      "LICENSE",
+      "version"
+    ],
+    "ignoredSuffixes": [".sym"]
+  },
+  "worker": {
+    "entry": "toolchain/json_worker.dart",
+    "relativeLayout": [
+      "worker/toolchain/json_worker.dart",
+      "worker/lib/json/json_toolchain_adapter.dart",
+      "worker/lib/json/json_workbench.dart"
+    ],
+    "sources": {
+      "worker/toolchain/json_worker.dart": "toolchain/json_worker.dart",
+      "worker/lib/json/json_toolchain_adapter.dart": "lib/json/json_toolchain_adapter.dart",
+      "worker/lib/json/json_workbench.dart": "lib/json/json_workbench.dart"
+    },
+    "imports": ["dart:convert", "dart:io", "dart:typed_data", "../lib/json/json_toolchain_adapter.dart"],
+    "packageResolution": "none",
+    "artifact": "formatted-document.json",
+    "maximumInputBytes": 2097152,
+    "maximumResponseBytes": 65536
+  },
+  "provenance": {
+    "classification": "acquired-preserved-binary",
+    "releaseQualified": false,
+    "emitsProducerNull": false,
+    "emitsReleaseRecord": false,
+    "statement": "The two locked .deb packages are an existing upstream Termux build of Dart 3.13.5. This repository downloads them, verifies their locked size and SHA-256, and stages them inside the producing workflow run and attempt. That is acquisition of preserved binaries. It is not a build, and it does not satisfy the producer:null rule.",
+    "notAComplianceClaim": [
+      "Same-attempt download, hash verification and staging do not make producer:null true.",
+      "This lock emits no producer:null field and no release record. It is internal research metadata.",
+      "The preserved-binary acquisition proposal is unadopted by amendment 4 and grants no capability, availability or packaging right."
+    ],
+    "forbiddenClaims": [
+      "Compiled the Dart VM from source in this run.",
+      "An upstream build performed before this run counts as this run's producer:null build.",
+      "producer:null is satisfied by an earlier producer or a pre-signed runtime receipt.",
+      "A release asset hash matches an unsigned hosted run without the same-attempt build.",
+      "Acquiring, verifying and staging preserved binaries inside one run and attempt satisfies producer:null."
+    ]
+  }
+}

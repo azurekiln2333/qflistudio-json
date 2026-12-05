@@ -1,0 +1,68 @@
+{
+  "fixture": "qfli-capability-canonical-strings/1",
+  "scope": "Canonicalizer primitive vectors; these objects are not complete capability documents. Expected strings have no BOM or trailing LF.",
+  "valid": [
+    {
+      "id": "escape-spelling",
+      "inputJson": "{\"s\":\"\\\"\\\\\\/\\b\\t\\n\\f\\r\\u0001\\u001f\"}",
+      "canonical": "{\"s\":\"\\\"\\\\/\\b\\t\\n\\f\\r\\u0001\\u001f\"}",
+      "byteLength": 35,
+      "utf8Hex": "7b2273223a225c225c5c2f5c625c745c6e5c665c725c75303030315c7530303166227d",
+      "sha256": "56b4b7ebd1f5728c1b15db55fc5817aea601450711bb434a11a57c60af0f17d6"
+    },
+    {
+      "id": "literal-unicode",
+      "inputJson": "{\"s\":\"\\u00e9\\u4e2d\\u0065\\u0301\\u2028\\u2029\\ud83d\\ude00\\u007f\"}",
+      "canonical": "{\"s\":\"é中é  😀\"}",
+      "byteLength": 27,
+      "utf8Hex": "7b2273223a22c3a9e4b8ad65cc81e280a8e280a9f09f98807f227d",
+      "sha256": "ee5ca9709ee6f94566ac103a2c469f1223458cb9463d027e4a5ea39ba78ec106"
+    },
+    {
+      "id": "code-point-key-order",
+      "inputJson": "{\"\\ud800\\udc00\":\"supplementary\",\"\\ue000\":\"bmp\",\"a\":\"ascii\"}",
+      "canonical": "{\"a\":\"ascii\",\"\":\"bmp\",\"𐀀\":\"supplementary\"}",
+      "byteLength": 48,
+      "utf8Hex": "7b2261223a226173636969222c22ee8080223a22626d70222c22f0908080223a22737570706c656d656e74617279227d",
+      "sha256": "144a1806534e5d25e81ad0b41219da80b94a75a737eb6b43658f489a26861d24"
+    },
+    {
+      "id": "recursive-order-and-array",
+      "inputJson": "{\"z\":[{\"b\":2,\"a\":1},\"e\\u0301\",\"\\u00e9\"],\"a\":true}",
+      "canonical": "{\"a\":true,\"z\":[{\"a\":1,\"b\":2},\"é\",\"é\"]}",
+      "byteLength": 41,
+      "utf8Hex": "7b2261223a747275652c227a223a5b7b2261223a312c2262223a327d2c2265cc81222c22c3a9225d7d",
+      "sha256": "37a073eae0b076a8b80773178f658e64709ce6d9bdf5c18bfef2d85889386ad8"
+    }
+  ],
+  "reject": [
+    {
+      "id": "nul-value",
+      "inputJson": "{\"s\":\"\\u0000\"}"
+    },
+    {
+      "id": "nul-key",
+      "inputJson": "{\"\\u0000\":\"x\"}"
+    },
+    {
+      "id": "lone-high-surrogate",
+      "inputJson": "{\"s\":\"\\ud800\"}"
+    },
+    {
+      "id": "lone-low-surrogate",
+      "inputJson": "{\"s\":\"\\udc00\"}"
+    },
+    {
+      "id": "decoded-duplicate",
+      "inputJson": "{\"a\":1,\"\\u0061\":2}"
+    },
+    {
+      "id": "fraction-token",
+      "inputJson": "{\"n\":1.0}"
+    },
+    {
+      "id": "exponent-token",
+      "inputJson": "{\"n\":1e0}"
+    }
+  ]
+}

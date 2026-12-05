@@ -21,6 +21,8 @@ local operations.
    central signing handoff identity.
 5. Read `tool/ci/test_packaging.py` and the relevant product source/tests. Keep
    new packaging regressions in the GitHub verify job.
+6. Read [`android-sdk-inputs.md`](android-sdk-inputs.md) before changing the
+   Android source SDK's CIPD checks or failure diagnostics.
 
 ## Source Map
 

@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Pure payload container for the JSON toolchain extension.
+
+  Forbidden by the frozen contract and by the hosted package gate:
+  uses-permission, activity, launcher, service, receiver, provider, Flutter and
+  any Java/Kotlin/Dex code. Do not add components here; the driver is a PIE in
+  lib/<abi>/libqfli_toolchain.so and is launched by the host application.
+
+  The seven com.azurekiln.qfli.toolchain.* metadata values are derived from the
+  staged assets/qfli-toolchain/manifest.json and capabilities.json at build
+  configuration time and cross-checked against them. JSON values are XML-escaped
+  before substitution because manifest placeholders are textual.
+-->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application
+        android:hasCode="false"
+        android:extractNativeLibs="true"
+        android:allowBackup="false"
+        android:label="QFLI JSON toolchain">
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.protocol"
+            android:value="${jsonToolchainProtocol}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.language"
+            android:value="${jsonToolchainLanguage}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.version"
+            android:value="${jsonToolchainVersion}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.actions"
+            android:value="${jsonToolchainActions}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.commands"
+            android:value="${jsonToolchainCommands}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.assetsVersion"
+            android:value="${jsonToolchainAssetsVersion}" />
+        <meta-data
+            android:name="com.azurekiln.qfli.toolchain.manifest"
+            android:value="${jsonToolchainManifestPath}" />
+    </application>
+</manifest>

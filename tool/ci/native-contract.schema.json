@@ -16,7 +16,7 @@
       "required": ["repository", "commit"],
       "properties": {
         "repository": {"const": "azurekiln2333/qflistudio-core"},
-        "commit": {"const": "8e031313ffc8d531c5a6b4d131f721f35da04c86"}
+        "commit": {"const": "97cad7ed134f6f9f3f1dae00a1a4a51586b4a524"}
       }
     },
     "plugin": {

@@ -46,3 +46,23 @@ and unchanged standalone history. Keep this test bound to `jsonProfile`.
 Run this integration test only in the GitHub Actions verify job, as part of the
 full product test suite. Local Flutter, Dart, analyzer, and test commands are
 prohibited by [`../cloud-only.md`](../cloud-only.md).
+
+## Timer-driven channel fixtures
+
+Mock MethodChannel handlers can run while `WidgetTester.pump` holds an async
+guard. Use Flutter's `expectSync` for synchronous matcher checks in those
+handlers, or assert the recorded calls after the awaited pump. The ordinary
+Flutter `expect` calls `TestAsyncUtils.guardSync`; using it inside a timer-driven
+channel callback can throw before the fixture records the request.
+
+For deadline regressions, preserve the exact before/at-deadline boundary and
+keep execution and cancellation replies independently pending. Assert the
+actual cancellation ID, retained busy state, failed-cleanup HOLD and rejection
+of late success. Do not extend deadlines, invoke timer callbacks manually or
+replace cancellation with a synthetic counter increment.
+
+If a callback appears absent, capture whether its timer fired and whether the
+task settled with an error before changing clock ownership. A zone-parent
+assertion does not prove the callback or channel handler completed. Hosted run
+`47320472718` demonstrated a real timer firing at 5,000,000 microseconds followed
+by a fixture guard error; the production cancellation path was not the cause.

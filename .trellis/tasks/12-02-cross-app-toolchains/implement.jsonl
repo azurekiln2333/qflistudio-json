@@ -1,0 +1,4 @@
+{"file": ".trellis/spec/json-offline.md", "reason": "Preserve parser semantics and product limits"}
+{"file": ".trellis/spec/backend/unsigned-packages.md", "reason": "Preserve producer, native and same-run gates"}
+{"file": ".trellis/spec/cloud-only.md", "reason": "Run verification on GitHub"}
+{"file": ".trellis/tasks/archive/2026-12/12-02-product-rollout/research/cross-app-toolchains.md", "reason": "Source inventory and parity cases predating freeze"}

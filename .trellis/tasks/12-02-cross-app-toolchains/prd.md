@@ -1,0 +1,9 @@
+# Validate and format JSON projects from Studio
+
+Studio users can validate a selected JSON file or receive a formatted copy without changing their source. Android uses the separately installed JSON extension. OHOS uses the JSON application's authorized foreground receiver. Only the installed platform's negotiated operations are offered.
+
+The authority is qflistudio-next at `b3c53351fd01cc3dd6996aa910e9bbbaa302098d`, `.trellis/tasks/12-02-cross-app-toolchains/design.md`, revision 1 amendment 6. Preserve the product's current parser behavior, UTF-16 diagnostic positions, JSON number handling, per-surface limits and offline operation. The [amendment 5 receipt](research/amendment-5-and-diagnostics.md) records the lease grammar and diagnostics artifact mapping.
+
+Acceptance requires a real Android driver, both ABIs in one extension APK, same-runtime/parser parity, and a receipt for the exact hosted run and attempt. The host integration must prove current-signer equality, execution from the installed extension by Next's UID, action results and cancellation on supported Android including a real 16 KiB page emulator. OHOS must authenticate the system caller, bound the transfer, support cancellation, and return complete formatted output through the negotiated grant. Shared Core and host evidence must identify their actual tested revisions. Keep each profile unavailable until its acceptance gates pass.
+
+On the Android product's shared path and in the extension, validation and formatting must execute byte-identical trusted worker and same-ABI runtime payloads. Preserve local product execution on API 24–28 and on supported devices running the 32-bit ARMv7 product process. Keep the existing editor parser, inherited editor Format and common JSON card semantics. Final promotion requires the amended candidate/gate/promotion records and actual green Core/Next implementation pins.

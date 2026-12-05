@@ -16,7 +16,7 @@ import tempfile
 import urllib.parse
 
 TARGETS = ("windows-x64", "linux-x64", "macos-universal", "ios-arm64", "android-multiabi", "ohos-arm64")
-CORE_COMMIT = "8e031313ffc8d531c5a6b4d131f721f35da04c86"
+CORE_COMMIT = "97cad7ed134f6f9f3f1dae00a1a4a51586b4a524"
 
 
 def fail(message: str) -> None:

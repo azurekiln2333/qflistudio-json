@@ -20,7 +20,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CORE_REF: 8e031313ffc8d531c5a6b4d131f721f35da04c86
+  CORE_REF: 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
   FLUTTER_VERSION: 3.50.0
   FLUTTER_COMMIT: ab2912035e160d9cad6306df307576da6128ebdb
   OHOS_FLUTTER_VERSION: 3.41.10-ohos-1.0.1
@@ -216,8 +216,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python tool/ci/run_logged.py flutter-apks -- flutter build apk --release --no-pub --split-per-abi --target-platform android-arm,android-arm64,android-x64
-          python tool/ci/run_logged.py flutter-aab -- flutter build appbundle --release --no-pub --target-platform android-arm,android-arm64,android-x64
+          python tool/ci/run_logged.py flutter-apks -- python tool/ci/retry_android_maven.py -- flutter build apk --release --no-pub --split-per-abi --target-platform android-arm,android-arm64,android-x64
+          python tool/ci/run_logged.py flutter-aab -- python tool/ci/retry_android_maven.py -- flutter build appbundle --release --no-pub --target-platform android-arm,android-arm64,android-x64
       - name: Create real distribution containers preserving payload metadata
         working-directory: qflistudio
         shell: bash
@@ -299,6 +299,44 @@ jobs:
           flutter-commit: ${{ env.OHOS_FLUTTER_COMMIT }}
           flutter-mode: ohos
           core-ref: ${{ env.CORE_REF }}
+      - name: Generate and check canonical OHOS toolchain capabilities
+        working-directory: qflistudio
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$QFLI_CORE_COMMIT" = 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
+          packages="$PWD/.dart_tool/package_config.json"
+          input="$PWD/toolchain/capabilities.json"
+          output="$PWD/ohos/entry/src/main/resources/rawfile/toolchain-capabilities.json"
+          digest="$RUNNER_TEMP/json-ohos-toolchain-capabilities.sha256"
+          core="$GITHUB_WORKSPACE/qflistudio-core"
+          dart="$QFLI_FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+          test -x "$dart"
+          test -f "$packages"
+          cd "$core"
+          args=(
+            "--packages=$packages" "$core/tool/interop/canonicalize_capabilities.dart"
+            --input "$input" --output "$output" --digest-output "$digest"
+          )
+          "$dart" "${args[@]}"
+          "$dart" "${args[@]}" --check
+          cmp "$input" "$output"
+          capability_sha="$(cat "$digest")"
+          printf '%s  %s\n' "$capability_sha" "$output" | sha256sum --check
+          printf 'OHOS toolchain capability SHA-256: `%s`\n' "$capability_sha" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Synchronize and verify the pinned Core receiver source
+        working-directory: qflistudio
+        shell: bash
+        run: |
+          set -euo pipefail
+          core=../qflistudio-core
+          ets=ohos/entry/src/main/ets
+          receiver="$ets/interop/shared/core"
+          sync_args=(--core-root "$core" --core-ref "$CORE_REF" --consumer-root "$ets")
+          python "$core/tool/interop/sync_ohos_receiver.py" --sync "${sync_args[@]}"
+          python "$core/tool/interop/sync_ohos_receiver.py" --check "${sync_args[@]}"
+          expected=075d71ab737c731414a804c094583484210efeb0ddd045df2e9f045a68c497de
+          printf '%s  %s\n' "$expected" "$receiver/CORE-SOURCE-MANIFEST.json" | sha256sum --check
       - name: Verify exact-pin OHOS native inputs
         working-directory: qflistudio
         shell: bash
@@ -356,6 +394,8 @@ jobs:
             qflistudio/build/ci-intermediates/flutter/
             ${{ runner.temp }}/ohos-package/flutter-build.log
             ${{ runner.temp }}/ohos-package/build-facts.json
+            qflistudio/ohos/entry/src/main/ets/interop/shared/core/CORE-SOURCE-MANIFEST.json
+            qflistudio/ohos/entry/src/main/ets/interop/shared/core/CORE-SOURCE.sha256
           retention-days: 3
           if-no-files-found: warn
       - name: OHOS native and toolchain diagnostics (3 days)

@@ -72,3 +72,12 @@ Initial coordinated writer: SQL coordinator, Herdr w62:p1, 2026-11-26.
 - 在 Git Bash 里用 herdr 发 `/new`、`/model`、`/thinking` 这类斜杠命令时，先设 `MSYS_NO_PATHCONV=1`，或改用 PowerShell。否则 Git Bash 会把 `/new` 改写成 `D:/ProgramFiles/Git/new`。
 - README 只写给用户：英文 README.md，简繁中文放 docs/。构建、测试、CI、签名和验收记录写进 docs/development.md。
 - Pi 遇到 429、Too Many Requests 或 concurrency limit 时，先用 `/new` 完整重派。连续三次仍失败，切到 `newapi/deepseek-v4.1-flash` 再重派。新任务先切回 `newapi/gpt-6.1-sol`。
+
+## Active coordination policy
+
+- These rules apply to every main agent and Pi. Do not run local builds, tests of any kind, analysis, lint, dependency installation or restore, packaging, emulators, or compilation. All validation runs in GitHub Actions. Read workflow status and logs with `gh`.
+- Create temporary files and worktrees only under `E:\MyNewProjects\Temp`. Never place them in this repository, `E:\MyNewProjects\QFLIProjects`, or `E:\MyNewProjects`.
+- Reuse the four existing execution Pi panes. Do not create agents or panes. Keep exactly one execution Pi on `newapi/gpt-6.1-sol` and three on `newapi/deepseek-v4.1-flash`, all with `thinking=max`. This split supersedes the default-model and fallback instructions above. Verify each live footer or current-session model-change event. Count the watchdog separately.
+- Address explicit pane IDs. Assign ownership per file, preserve other agents' edits, and continue stopped agents with concrete work within the approved scope. Avoid long blocking waits.
+- Use an operational retry ceiling of 100 attempts. Inspect the outcome before resubmitting a mutating operation. A retry does not authorize a duplicate commit, push, or dispatch.
+- The coordinator owns shared-branch pushes. Commit only owned paths, inspect Git status before staging, and keep failed required CI jobs blocking for merge.

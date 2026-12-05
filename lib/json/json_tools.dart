@@ -1,13 +1,17 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:isolate';
+import 'dart:typed_data';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qfli_studio_core/pages/tools_grid.dart';
 import 'package:qfli_studio_core/store/project_store.dart';
 
 import 'json_schema.dart';
+import 'json_shared_execution.dart';
+import 'json_toolchain_adapter.dart';
 import 'json_workbench.dart';
 
 enum JsonOperation {
@@ -124,6 +128,12 @@ enum JsonOperation {
   }
 }
 
+/// Starts a shared formatter task with a captured UTF-8 source snapshot.
+typedef JsonSharedFormatTaskFactory = JsonSharedTask Function(
+  Uint8List sourceBytes,
+  Duration timeout,
+);
+
 /// Each task owns a worker so expensive patterns can be stopped, including when
 /// the page closes. Timing out a Future alone would leave its isolate running.
 class JsonOperationTask {
@@ -132,7 +142,33 @@ class JsonOperationTask {
     String source, [
     String second = '',
     Duration timeout = const Duration(seconds: 5),
-  ]) {
+  ]) : this._(operation, source, second, timeout, null, null);
+
+  @visibleForTesting
+  JsonOperationTask.withSharedFormatTaskFactory(
+    JsonOperation operation,
+    String source, {
+    String second = '',
+    Duration timeout = const Duration(seconds: 5),
+    required JsonSharedFormatTaskFactory sharedFormatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
+  }) : this._(
+         operation,
+         source,
+         second,
+         timeout,
+         sharedFormatTaskFactory,
+         usesSharedProduct,
+       );
+
+  JsonOperationTask._(
+    JsonOperation operation,
+    String source,
+    String second,
+    Duration timeout,
+    JsonSharedFormatTaskFactory? sharedFormatTaskFactory,
+    Future<bool> Function()? usesSharedProduct,
+  ) {
     _subscription = _port.listen((message) {
       if (message is (bool, String)) {
         if (message.$1) {
@@ -144,8 +180,17 @@ class JsonOperationTask {
         _fail('操作未能完成，请缩小输入后重试');
       }
     });
-    _timer = Timer(timeout, () => _fail('处理超时，请缩小输入或简化 Schema 规则'));
-    unawaited(_start(operation, source, second));
+    _timer = Timer(timeout, _onTimeout);
+
+    if (operation == JsonOperation.format &&
+        (sharedFormatTaskFactory != null ||
+            JsonSharedExecution.isSupportedPlatform)) {
+      unawaited(
+        _format(source, second, timeout, sharedFormatTaskFactory, usesSharedProduct),
+      );
+    } else {
+      unawaited(_start(operation, source, second));
+    }
   }
 
   final _completion = Completer<String>();
@@ -153,7 +198,46 @@ class JsonOperationTask {
   late final StreamSubscription<Object?> _subscription;
   late final Timer _timer;
   Isolate? _worker;
+  JsonSharedTask? _sharedTask;
+  Future<void>? _cancellation;
+  bool _sharedCancelRequested = false;
   Future<String> get result => _completion.future;
+
+  Future<void> _format(
+    String source,
+    String second,
+    Duration timeout,
+    JsonSharedFormatTaskFactory? factory,
+    Future<bool> Function()? resolveRoute,
+  ) async {
+    try {
+      final shared = (factory != null && resolveRoute == null) ||
+          await (resolveRoute ?? JsonSharedExecution.usesSharedProduct)();
+      // Cancellation or the deadline can settle this task while the host
+      // identifies the installed product. Neither backend has started yet.
+      if (_completion.isCompleted) return;
+      if (!shared) {
+        await _start(JsonOperation.format, source, second);
+        return;
+      }
+      if (source.length > JsonWorkbench.maximumLength ||
+          second.length > JsonWorkbench.maximumLength) {
+        _fail('输入超过 2 Mi 字符上限');
+        return;
+      }
+      final bytes = Uint8List.fromList(utf8.encode(source));
+      final task = factory?.call(bytes, timeout) ??
+          JsonSharedExecution.start(
+            action: JsonToolchainAction.format,
+            sourceBytes: bytes,
+            timeout: timeout,
+          );
+      _sharedTask = task;
+      await _startShared(task);
+    } on Object catch (error) {
+      _fail(_errorMessage(error));
+    }
+  }
 
   Future<void> _start(
     JsonOperation operation,
@@ -173,6 +257,69 @@ class JsonOperationTask {
     }
   }
 
+  Future<void> _startShared(JsonSharedTask task) async {
+    try {
+      final result = await task.result;
+      if (_sharedCancelRequested || _completion.isCompleted) return;
+      if (!result.succeeded) throw FormatException(result.diagnosticText);
+      final output = result.formattedText;
+      if (output.length > JsonWorkbench.maximumOutputLength) {
+        throw const FormatException('结果超过 4 Mi 字符上限，请缩小输入');
+      }
+      _complete(output);
+    } on Object catch (error) {
+      if (_sharedCancelRequested || _completion.isCompleted) return;
+      _fail(_errorMessage(error));
+    }
+  }
+
+  static String _errorMessage(Object error) => error is FormatException
+      ? error.message.toString()
+      : '操作未能完成，请检查输入数据';
+
+  void _onTimeout() {
+    // The first request owns both the reason and the cleanup handle.
+    if (_completion.isCompleted || _cancellation != null) return;
+    if (_sharedTask == null) {
+      _fail('处理超时，请缩小输入或简化 Schema 规则');
+      return;
+    }
+    final cancellation = _cancelShared('处理超时，请缩小输入或简化 Schema 规则');
+    _cancellation = cancellation;
+    // Observe timer errors without replacing the failing cancellation future.
+    // Both result and an explicit cancel still report a cleanup failure.
+    unawaited(
+      cancellation.catchError((Object error) => _fail(_errorMessage(error))),
+    );
+  }
+
+  /// Stops an isolate immediately or awaits confirmed shared-worker cleanup.
+  Future<void> cancel() {
+    final current = _cancellation;
+    if (current != null) return current;
+    if (_sharedTask != null) {
+      return _cancellation = _cancelShared('操作已取消');
+    }
+    if (!_completion.isCompleted) _fail('操作已取消');
+    return Future<void>.value();
+  }
+
+  Future<void> _cancelShared(String reason) async {
+    final sharedTask = _sharedTask;
+    if (sharedTask == null) {
+      _fail(reason);
+      return;
+    }
+    _sharedCancelRequested = true;
+    try {
+      await sharedTask.cancel();
+      _fail(reason);
+    } on Object catch (error) {
+      _fail(_errorMessage(error));
+      rethrow;
+    }
+  }
+
   void _complete(String output) {
     if (_completion.isCompleted) return;
     _completion.complete(output);
@@ -184,8 +331,6 @@ class JsonOperationTask {
     _completion.completeError(FormatException(error));
     _close();
   }
-
-  void cancel() => _fail('操作已取消');
 
   void _close() {
     _timer.cancel();
@@ -255,11 +400,23 @@ class _JsonOperationPageState extends State<JsonOperationPage> {
   bool get _running => _task != null;
   @override
   void dispose() {
-    _task?.cancel();
+    final task = _task;
+    if (task != null) unawaited(_cancelTask(task));
     _source.dispose();
     _second.dispose();
     _result.dispose();
     super.dispose();
+  }
+
+  Future<void> _cancelTask(JsonOperationTask task) async {
+    try {
+      await task.cancel();
+    } on FormatException catch (error) {
+      // The task result carries the same cleanup failure to the active run.
+      if (mounted) setState(() => _error = error.message.toString());
+    } on Object catch (_) {
+      if (mounted) setState(() => _error = '操作未能完成，请检查输入数据');
+    }
   }
 
   Future<void> _run() async {
@@ -356,7 +513,10 @@ class _JsonOperationPageState extends State<JsonOperationPage> {
             ),
             if (_running)
               TextButton(
-                onPressed: () => _task?.cancel(),
+                onPressed: () {
+                  final task = _task;
+                  if (task != null) unawaited(_cancelTask(task));
+                },
                 child: const Text('取消'),
               ),
             OutlinedButton.icon(
