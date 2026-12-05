@@ -84,18 +84,23 @@ class AndroidMavenRetryTests(unittest.TestCase):
             mock.call(command, stdout=retry.subprocess.PIPE, stderr=retry.subprocess.STDOUT),
             mock.call(command, stdout=retry.subprocess.PIPE, stderr=retry.subprocess.STDOUT),
         ])
-        sleep.assert_called_once_with(15)
+        sleep.assert_called_once_with(retry.BACKOFF_SECONDS[0])
         self.assertIn(MAVEN_FAILURE, output)
-        self.assertIn(b"attempt 2/3", output)
+        self.assertIn(f"attempt 2/{retry.MAX_ATTEMPTS}".encode(), output)
         self.assertTrue(output.endswith(b"BUILD SUCCESSFUL\n"))
 
-    def test_maven_429_exhausts_three_attempts_and_returns_last_exit(self):
-        result, popen, sleep, _, _ = self.run_attempts(
-            [(MAVEN_FAILURE, 11), (MAVEN_FAILURE, 12), (MAVEN_FAILURE, 13)]
+    def test_maven_429_exhausts_the_bounded_budget_and_returns_last_exit(self):
+        attempts = [
+            (MAVEN_FAILURE, 100 + index)
+            for index in range(retry.MAX_ATTEMPTS)
+        ]
+        result, popen, sleep, _, _ = self.run_attempts(attempts)
+        self.assertEqual(result, 100 + retry.MAX_ATTEMPTS - 1)
+        self.assertEqual(popen.call_count, retry.MAX_ATTEMPTS)
+        self.assertEqual(
+            sleep.call_args_list,
+            [mock.call(delay) for delay in retry.BACKOFF_SECONDS],
         )
-        self.assertEqual(result, 13)
-        self.assertEqual(popen.call_count, 3)
-        self.assertEqual(sleep.call_args_list, [mock.call(15), mock.call(30)])
 
     def test_configuration_artifact_head_and_crlf_failure_is_recognized(self):
         output = MAVEN_FAILURE.replace(b"all files", b"all artifacts")
@@ -104,7 +109,7 @@ class AndroidMavenRetryTests(unittest.TestCase):
         result, popen, sleep, _, _ = self.run_attempts([(output, 1), (b"ok\n", 0)])
         self.assertEqual(result, 0)
         self.assertEqual(popen.call_count, 2)
-        sleep.assert_called_once_with(15)
+        sleep.assert_called_once_with(retry.BACKOFF_SECONDS[0])
 
     def test_success_does_not_retry_even_when_output_contains_a_maven_failure(self):
         result, popen, sleep, _, _ = self.run_attempts([(MAVEN_FAILURE, 0)])
@@ -143,7 +148,7 @@ class AndroidMavenRetryTests(unittest.TestCase):
         )
         self.assertEqual(result, 9)
         self.assertEqual(popen.call_count, 2)
-        sleep.assert_called_once_with(15)
+        sleep.assert_called_once_with(retry.BACKOFF_SECONDS[0])
 
     def test_later_test_failure_blocks_earlier_maven_diagnostics(self):
         output = MAVEN_FAILURE + (
@@ -186,7 +191,7 @@ class AndroidMavenRetryTests(unittest.TestCase):
         result, popen, sleep, _, _ = self.run_attempts([(output, 1), (b"ok\n", 0)])
         self.assertEqual(result, 0)
         self.assertEqual(popen.call_count, 2)
-        sleep.assert_called_once_with(15)
+        sleep.assert_called_once_with(retry.BACKOFF_SECONDS[0])
 
     def test_large_output_streams_in_full_with_a_bounded_classifier(self):
         sizes = []
@@ -239,7 +244,7 @@ class AndroidMavenRetryTests(unittest.TestCase):
         )
         self.assertEqual(result, 127)
         self.assertEqual(popen.call_count, 2)
-        sleep.assert_called_once_with(15)
+        sleep.assert_called_once_with(retry.BACKOFF_SECONDS[0])
 
     def test_argv_cwd_and_environment_are_inherited_without_a_shell(self):
         command = ["./gradlew", "--no-daemon", "-Pvalue=space and ;$(literal)"]

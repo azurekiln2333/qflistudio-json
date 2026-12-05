@@ -10,8 +10,10 @@ import time
 from collections.abc import Sequence
 
 
-MAX_ATTEMPTS = 3
-BACKOFF_SECONDS = (15, 30)
+# Maven Central rate limits can outlast a short burst. Keep the retry budget
+# bounded and finite while allowing a wall of 429s longer than a few retries.
+MAX_ATTEMPTS = 5
+BACKOFF_SECONDS = (15, 30, 60, 90)
 CLASSIFIER_LIMIT = 64 * 1024
 READ_SIZE = 8192
 
