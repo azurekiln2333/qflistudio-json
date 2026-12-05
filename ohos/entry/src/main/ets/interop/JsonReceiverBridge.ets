@@ -122,11 +122,20 @@ class JsonReceiverRuntime implements ReceiverRuntimeHandle {
   }
 
   stopAndRelease(_reason: ReceiverStopReason): Promise<ReceiverStopOutcome> {
-    if (this.stopping === null) {
-      this.stopped = true;
-      this.stopping = this.stop();
-    }
-    return this.stopping;
+    this.stopped = true;
+    if (this.stopping !== null) return this.stopping;
+    // Publish the in-flight handle before a cancel callback can re-enter.
+    // An unconfirmed stop retains the launch fence but permits cleanup retries.
+    const stopping = Promise.resolve().then(() => this.stop());
+    this.stopping = stopping;
+    stopping.then((outcome: ReceiverStopOutcome): void => {
+      if ((!outcome.runtimeStopped || !outcome.resourcesReleased) && this.stopping === stopping) {
+        this.stopping = null;
+      }
+    }, (): void => {
+      if (this.stopping === stopping) this.stopping = null;
+    });
+    return stopping;
   }
 
   private async stop(): Promise<ReceiverStopOutcome> {

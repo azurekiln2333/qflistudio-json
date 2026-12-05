@@ -100,8 +100,12 @@ abstract final class JsonOhosToolchainDeflate {
     }
     if (lengths[256] == 0) _invalid();
     return (
-      _Huffman(lengths.sublist(0, literals)),
-      _Huffman(lengths.sublist(literals), allowEmpty: true),
+      _Huffman(lengths.sublist(0, literals), allowSingleSymbol: true),
+      _Huffman(
+        lengths.sublist(literals),
+        allowEmpty: true,
+        allowSingleSymbol: true,
+      ),
     );
   }
 
@@ -155,7 +159,11 @@ class _Bits {
 }
 
 class _Huffman {
-  _Huffman(List<int> lengths, {bool allowEmpty = false}) {
+  _Huffman(
+    List<int> lengths, {
+    bool allowEmpty = false,
+    bool allowSingleSymbol = false,
+  }) {
     final counts = List.filled(16, 0);
     for (final length in lengths) {
       if (length < 0 || length > 15) JsonOhosToolchainDeflate._invalid();
@@ -168,7 +176,15 @@ class _Huffman {
       symbols += counts[length];
       if (remaining < 0) JsonOhosToolchainDeflate._invalid();
     }
-    if (symbols == 0 && !allowEmpty) JsonOhosToolchainDeflate._invalid();
+    if (symbols == 0) {
+      if (!allowEmpty) JsonOhosToolchainDeflate._invalid();
+      return;
+    }
+    // zlib inflate_table permits an incomplete LENS/DISTS tree only for one
+    // one-bit symbol. The code-length alphabet must always be complete.
+    if (remaining > 0 && !(allowSingleSymbol && symbols == 1 && counts[1] == 1)) {
+      JsonOhosToolchainDeflate._invalid();
+    }
     final next = List.filled(16, 0);
     var code = 0;
     for (var length = 1; length <= 15; length++) {
