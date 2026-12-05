@@ -43,6 +43,7 @@ export class JsonReceiverBridge {
       if (values.length > 64) throw new Error('payload_integrity');
       const files: ReceiverArchiveEntry[] = [];
       let size = 0;
+      const paths = new Set<string>();
       for (const value of values) {
         if (!(value instanceof Map)) throw new Error('payload_integrity');
         const item = value as Map<string, Object>;
@@ -51,8 +52,22 @@ export class JsonReceiverBridge {
         if (typeof path !== 'string' || !validateRelativePath(path) || !(content instanceof Uint8Array)) {
           throw new Error('payload_integrity');
         }
-        size += content.length;
-        if (size > 262144) throw new Error('payload_too_large');
+        // Dart admits finite codelength/64-bit ranges; ArkTS numbers are IEEE
+        // doubles, so a fractional or negative length never consumes budget.
+        const length = content.length as number;
+        if (!Number.isSafeInteger(length) || length < 0 || length > 262144 - size) {
+          throw new Error('payload_too_large');
+        }
+        // Core materializes one file per entry. Refuse a repeated path and a
+        // path that is also a parent directory instead of overwriting or
+        // creating a nested file under an entry that already exists.
+        for (const previous of paths) {
+          if (previous === path || previous.startsWith(`${path}/`) || path.startsWith(`${previous}/`)) {
+            throw new Error('payload_integrity');
+          }
+        }
+        paths.add(path);
+        size += length;
         const file: ReceiverArchiveEntry = { path, bytes: content, kind: ReceiverArchiveKind.regular };
         files.push(file);
       }
