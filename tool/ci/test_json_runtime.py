@@ -504,6 +504,8 @@ class SdkCipdIntegrityTests(unittest.TestCase):
                 result_file.symlink_to(target)
             elif kind == "dangling-symlink":
                 result_file.symlink_to(result_file.parent / "missing.json")
+            elif kind == "fifo":
+                os.mkfifo(result_file)
             elif kind == "hardlink":
                 target = result_file.parent / "target.json"
                 target.write_bytes(payload)
@@ -574,7 +576,9 @@ class SdkCipdIntegrityTests(unittest.TestCase):
         for payload in (b'{}', base, b'{"result":{}}', at_limit):
             with self.subTest(payload=payload):
                 self.checker_output(payload=payload)
-                self.check()
+                with redirect_stdout(io.StringIO()) as output:
+                    sdk_builder.verify_cipd_integrity(self.client, self.workspace, self.expected)
+                self.assertNotIn(" diagnostic ", output.getvalue())
         self.assert_scratch_removed()
 
     def test_exit_zero_actions_fatal_and_other_codes_never_pass(self):
@@ -618,7 +622,7 @@ class SdkCipdIntegrityTests(unittest.TestCase):
                 self.assertFalse((scratch / "packages.ensure").exists())
 
     def test_symlink_nonregular_and_multiple_link_outputs_are_rejected(self):
-        for kind in ("symlink", "dangling-symlink", "directory", "hardlink"):
+        for kind in ("symlink", "dangling-symlink", "directory", "hardlink", "fifo"):
             with self.subTest(kind=kind):
                 self.checker_output(kind=kind)
                 with self.assertRaisesRegex(sdk_builder.BuildError, "regular file"):
@@ -660,17 +664,395 @@ class SdkCipdIntegrityTests(unittest.TestCase):
 
     def test_output_mutation_during_read_is_rejected(self):
         self.checker_output()
-        original_read = sdk_builder.read_json
+        original_fdopen = sdk_builder.os.fdopen
 
-        def replace_after_read(path, *, limit):
-            self.assertEqual(limit, sdk_builder.MAX_INTEGRITY_JSON_BYTES)
-            result = original_read(path, limit=limit)
-            path.write_bytes(b'{"result":{}} ')
-            return result
+        def replace_after_read(descriptor, mode):
+            stream = original_fdopen(descriptor, mode)
+            original_read = stream.read
 
-        with mock.patch.object(sdk_builder, "read_json", side_effect=replace_after_read):
+            def read(size):
+                data = original_read(size)
+                (self.output_directories[-1] / "check.json").write_bytes(b'{"result":{}} ')
+                return data
+
+            stream.read = read
+            return stream
+
+        with mock.patch.object(sdk_builder.os, "fdopen", side_effect=replace_after_read):
             with self.assertRaisesRegex(sdk_builder.BuildError, "changed while reading"):
                 self.check()
+        self.assert_scratch_removed()
+
+    def diagnostics(self, *, returncode=0, payload=b'{"result":null}', kind="regular"):
+        self.checker_output(returncode=returncode, payload=payload, kind=kind)
+        output = io.StringIO()
+        message = "healthy exit 5" if type(returncode) is not int or returncode != 5 else "CIPD integrity"
+        with redirect_stdout(output), self.assertRaisesRegex(sdk_builder.BuildError, message):
+            sdk_builder.verify_cipd_integrity(self.client, self.workspace, self.expected)
+        text = output.getvalue()
+        rows = []
+        for line in text.splitlines():
+            if " diagnostic " in line:
+                label, payload = line.split(" diagnostic ", 1)
+                rows.append((label.removeprefix("sdk-build: CIPD "), json.loads(payload)))
+        return text, rows
+
+    def test_failed_exit_captures_json_hash_actions_and_links_before_cleanup(self):
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        for relative in sdk_builder.CIPD_GL_PATHS:
+            link = sysroot / relative
+            link.parent.mkdir(parents=True)
+            link.symlink_to("libGL.so.1")
+            (link.parent / "libGL.so.1").symlink_to("libGL.so.1.2")
+            (link.parent / "libGL.so.1.2").write_bytes(b"not read by diagnostics")
+        payload = json.dumps({"result": {"sdk/buildtools/sysroot/linux": {"to_repair": [{
+            "repair_plan": {"to_relink": list(sdk_builder.CIPD_GL_PATHS)},
+        }]}}}).encode("utf-8")
+        text, rows = self.diagnostics(payload=payload)
+        integrity = rows[0][1]
+        self.assertEqual(integrity["returncode"], 0)
+        self.assertEqual(integrity["checkJson"], {"bytes": len(payload),
+                                                  "sha256": hashlib.sha256(payload).hexdigest()})
+        self.assertEqual(json.loads(integrity["actions"]["json"]), json.loads(payload))
+        links = [row for label, row in rows if label == "sysroot"]
+        self.assertEqual([row["path"] for row in links], list(sdk_builder.CIPD_GL_PATHS))
+        for row in links:
+            self.assertEqual([item.get("readlink") for item in row["chain"]],
+                             ["libGL.so.1", "libGL.so.1.2", None])
+        self.assertLess(len(text), 32768)
+        self.assertEqual((sysroot / sdk_builder.CIPD_GL_PATHS[0]).readlink(), Path("libGL.so.1"))
+        self.assert_scratch_removed()
+
+    def test_unhealthy_rc_and_unsafe_json_log_explicit_unavailable(self):
+        cases = [(kind, b'{"result":null}') for kind in (
+            "missing", "stale", "symlink", "dangling-symlink", "hardlink", "directory",
+        )]
+        cases.extend(("regular", payload) for payload in (
+            b'{"result":null,"result":{}}', b'{"result":NaN}', b'{"result":Infinity}',
+            b'{"result":-Infinity}', b'\xff', b'{"result":null}' + b' ' * 65536,
+        ))
+        for kind, payload in cases:
+            with self.subTest(kind=kind, payload=payload[:40]):
+                text, rows = self.diagnostics(returncode=-9, payload=payload, kind=kind)
+                self.assertEqual(rows[0][1]["returncode"], -9)
+                self.assertIn("unavailable", rows[0][1]["checkJson"])
+                self.assertNotIn("sha256", rows[0][1]["checkJson"])
+                self.assertLess(len(text), 32768)
+        self.assert_scratch_removed()
+
+    def test_diagnostic_exceptions_and_broken_log_sink_preserve_primary_failure(self):
+        for returncode, diagnostic in ((0, "healthy exit 5"), (5, "reports actions")):
+            for broken_sink in (False, True):
+                with self.subTest(returncode=returncode, broken_sink=broken_sink):
+                    self.checker_output(returncode=returncode, payload=b'{"result":{"sdk/test":{}}}')
+                    failure = sdk_builder.BuildError(diagnostic)
+                    original_require = sdk_builder.require
+
+                    def require(value, message):
+                        if diagnostic in message and not value:
+                            raise failure
+                        original_require(value, message)
+
+                    def diagnostic_capture(*args):
+                        self.assertTrue(self.output_directories[-1].is_dir())
+                        if broken_sink:
+                            sink.side_effect = OSError("log sink unavailable")
+                        raise RuntimeError("diagnostic unavailable")
+
+                    with mock.patch.object(sdk_builder, "require", side_effect=require), \
+                            mock.patch.object(sdk_builder, "_cipd_integrity_diagnostics",
+                                              side_effect=diagnostic_capture), \
+                            mock.patch("builtins.print") as sink:
+                        with self.assertRaises(sdk_builder.BuildError) as caught:
+                            sdk_builder.verify_cipd_integrity(self.client, self.workspace, self.expected)
+                    self.assertIs(caught.exception, failure)
+        self.assert_scratch_removed()
+
+    def test_diagnostic_reader_failure_cannot_mask_nonhealthy_exit(self):
+        self.checker_output(returncode=0)
+        with mock.patch.object(sdk_builder, "_cipd_check_json", side_effect=RuntimeError("reader broke")):
+            with redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(sdk_builder.BuildError, "healthy exit 5"):
+                    sdk_builder.verify_cipd_integrity(self.client, self.workspace, self.expected)
+        self.assert_scratch_removed()
+
+    def test_diagnostic_uses_only_fixed_paths_not_action_names(self):
+        outside = self.root / "untrusted-diagnostic-target"
+        outside.write_bytes(b"must not read or alter")
+        payload = json.dumps({"result": {str(outside): {"to_repair": [{
+            "package": "../../untrusted-diagnostic-target",
+            "repair_plan": {"to_relink": [str(outside), "../untrusted-diagnostic-target"]},
+        }]}}}).encode("utf-8")
+        original_open = sdk_builder.os.open
+
+        def open_fixed(path, *args, **kwargs):
+            self.assertNotIn("untrusted-diagnostic-target", str(path))
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(sdk_builder.os, "open", side_effect=open_fixed):
+            _, rows = self.diagnostics(payload=payload)
+        self.assertEqual(outside.read_bytes(), b"must not read or alter")
+        self.assertEqual([row["path"] for label, row in rows if label == "sysroot"],
+                         list(sdk_builder.CIPD_GL_PATHS))
+        self.assert_scratch_removed()
+
+    def test_diagnostic_json_escapes_controls_and_has_total_output_bound(self):
+        marker = "\n\r\x1b[31m\u202e::error::untrusted"
+        payload = json.dumps({"result": {marker + "x" * 32000: marker * 600}}).encode("utf-8")
+        text, rows = self.diagnostics(payload=payload)
+        self.assertLess(len(text), 32768)
+        self.assertTrue(rows)
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\u202e", text)
+        self.assertTrue(all(line.startswith("sdk-build: ") for line in text.splitlines()))
+        self.assertLess(max(map(len, text.splitlines())), 4096)
+        self.assert_scratch_removed()
+
+    def test_fixed_probes_never_traverse_parent_or_sysroot_symlinks(self):
+        outside = self.root / "outside"
+        outside.mkdir()
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        sysroot.parent.mkdir(parents=True)
+        sysroot.symlink_to(outside, target_is_directory=True)
+        _, rows = self.diagnostics()
+        self.assertTrue(all("unavailable" in row for label, row in rows if label == "sysroot"))
+        sysroot.unlink()
+        sysroot.mkdir()
+        (sysroot / "usr").symlink_to(outside, target_is_directory=True)
+        original_open = sdk_builder.os.open
+
+        def guarded_open(path, *args, **kwargs):
+            self.assertNotEqual(path, outside)
+            self.assertNotIn("libGL.so", str(path))
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(sdk_builder.os, "open", side_effect=guarded_open):
+            _, rows = self.diagnostics()
+        self.assertTrue(all("unavailable" in row for label, row in rows if label == "sysroot"))
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assert_scratch_removed()
+
+    def test_link_chains_stop_on_escape_cycle_absolute_and_depth_without_opening_targets(self):
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        original_open = sdk_builder.os.open
+        targets = ("/etc/passwd", "../../../../escape", "libGL.so", "hop0")
+        for relative, target in zip(sdk_builder.CIPD_GL_PATHS, targets):
+            link = sysroot / relative
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
+            if target == "hop0":
+                for hop in range(10):
+                    (link.parent / f"hop{hop}").symlink_to(f"hop{hop + 1}")
+
+        def guarded_open(path, *args, **kwargs):
+            self.assertNotIn("libGL.so", str(path))
+            self.assertFalse(str(path).startswith("hop"))
+            self.assertNotEqual(str(path), "/etc/passwd")
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(sdk_builder.os, "open", side_effect=guarded_open), \
+                mock.patch.object(Path, "iterdir", side_effect=AssertionError("no directory enumeration")), \
+                mock.patch.object(Path, "rglob", side_effect=AssertionError("no recursive walk")):
+            text, rows = self.diagnostics()
+        probes = [row for label, row in rows if label == "sysroot"]
+        self.assertEqual(len(probes), 4)
+        for row, reason in zip(probes, ("absolute", "escapes sysroot", "cycle", "8 hops")):
+            self.assertIn(reason, row["unavailable"])
+            self.assertLessEqual(len(row["chain"]), 8)
+        self.assertLess(len(text), 32768)
+        self.assert_scratch_removed()
+
+    def test_link_chain_rejects_cancelled_untrusted_parent_before_normalizing(self):
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        link = sysroot / sdk_builder.CIPD_GL_PATHS[0]
+        link.parent.mkdir(parents=True)
+        link.symlink_to("untrusted/../libGL.so.1")
+        (link.parent / "untrusted").symlink_to(self.root, target_is_directory=True)
+        (link.parent / "libGL.so.1").write_bytes(b"not the kernel's target")
+        _, rows = self.diagnostics()
+        probe = next(row for label, row in rows if label == "sysroot")
+        self.assertIn("unresolved dot-dot", probe["unavailable"])
+        self.assertEqual(len(probe["chain"]), 1)
+        self.assert_scratch_removed()
+
+    def test_link_targets_requiring_directory_semantics_are_not_normalized_to_files(self):
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        for relative, target in zip(sdk_builder.CIPD_GL_PATHS,
+                                    ("libGL.so.1/", "libGL.so.1/.", "libGL.so.1/..", ".")):
+            link = sysroot / relative
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
+            (link.parent / "libGL.so.1").write_bytes(b"regular file")
+        _, rows = self.diagnostics()
+        for label, row in rows:
+            if label == "sysroot":
+                self.assertIn("directory-required", row["unavailable"])
+                self.assertEqual(len(row["chain"]), 1)
+        self.assert_scratch_removed()
+
+    def test_link_targets_with_controls_or_excessive_path_bounds_are_not_traversed(self):
+        sysroot = self.workspace.joinpath(*sdk_builder.CIPD_SYSROOT)
+        targets = ("\n\r\x1b\u202e::error::link", "x" * 1025, "a/" * 65 + "a", "/absolute")
+        for relative, target in zip(sdk_builder.CIPD_GL_PATHS, targets):
+            link = sysroot / relative
+            link.parent.mkdir(parents=True)
+            link.symlink_to(target)
+        text, rows = self.diagnostics()
+        self.assertEqual(len([row for label, row in rows if label == "sysroot"]), 4)
+        self.assertTrue(all("unavailable" in row for label, row in rows if label == "sysroot"))
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\u202e", text)
+        self.assertLess(len(text), 32768)
+        self.assert_scratch_removed()
+
+    def manifest_fixture(self, *, slot="7", files=None):
+        directory = self.workspace / ".cipd" / "pkgs" / slot
+        directory.mkdir(parents=True)
+        (directory / "description.json").write_text(json.dumps({
+            "subdir": "/".join(sdk_builder.CIPD_SYSROOT),
+            "package_name": sdk_builder.CIPD_SYSROOT_PACKAGE,
+        }), encoding="utf-8")
+        (directory / "_current").symlink_to(sdk_builder.CIPD_SYSROOT_INSTANCE)
+        manifest = directory / sdk_builder.CIPD_SYSROOT_INSTANCE / ".cipdpkg" / "manifest.json"
+        manifest.parent.mkdir(parents=True)
+        manifest.write_text(json.dumps({
+            "format_version": "1.1", "package_name": sdk_builder.CIPD_SYSROOT_PACKAGE,
+            "files": files if files is not None else [
+                {"name": name, "size": 0, "symlink": "libGL.so.1", "hash": ""}
+                for name in sdk_builder.CIPD_GL_PATHS
+            ],
+        }), encoding="utf-8")
+        return directory, manifest
+
+    def test_deployed_manifest_hash_and_fixed_rows_are_diagnostic_only(self):
+        slot, manifest = self.manifest_fixture()
+        data = manifest.read_bytes()
+        text, rows = self.diagnostics()
+        evidence = next(row for label, row in rows if label == "manifest")
+        self.assertEqual(evidence["sha256"], hashlib.sha256(data).hexdigest())
+        self.assertEqual(evidence["bytes"], len(data))
+        self.assertEqual([row["name"] for row in evidence["rows"]], list(sdk_builder.CIPD_GL_PATHS))
+        self.assertTrue(all(row["symlink"] == "libGL.so.1" for row in evidence["rows"]))
+        self.assertIn("local deployed metadata only", evidence["qualification"])
+        self.assertIn("unavailable", next(row for label, row in rows if label == "archive"))
+        self.assertEqual(manifest.read_bytes(), data)
+        self.assertEqual((slot / "_current").readlink(), Path(sdk_builder.CIPD_SYSROOT_INSTANCE))
+        self.assertLess(len(text), 32768)
+        self.assert_scratch_removed()
+
+    def test_deployed_manifest_rejects_unsafe_metadata_and_keeps_failure(self):
+        for index, kind in enumerate((
+            "missing", "description-link", "description-hardlink", "description-oversize",
+            "description-identity", "current-target", "current-regular", "instance-link",
+            "metadata-parent-link", "manifest-link", "manifest-hardlink", "manifest-oversize",
+            "manifest-fifo", "manifest-duplicate", "manifest-constant", "manifest-package",
+            "duplicate-probe", "ambiguous",
+        )):
+            with self.subTest(kind=kind):
+                self.workspace = self.root / f"manifest-{index}"
+                self.workspace.mkdir()
+                slot, manifest = self.manifest_fixture()
+                description = slot / "description.json"
+                if kind == "missing":
+                    manifest.unlink()
+                elif kind in ("description-link", "description-hardlink"):
+                    saved = slot / "saved-description"
+                    description.rename(saved)
+                    if kind == "description-link":
+                        description.symlink_to(saved)
+                    else:
+                        os.link(saved, description)
+                elif kind == "description-oversize":
+                    description.write_bytes(b" " * 4097)
+                elif kind == "description-identity":
+                    description.write_text('{"subdir":"../escape","package_name":"wrong"}', encoding="ascii")
+                elif kind == "current-target":
+                    (slot / "_current").unlink()
+                    (slot / "_current").symlink_to("../../escape")
+                elif kind == "current-regular":
+                    (slot / "_current").unlink()
+                    (slot / "_current").write_text(sdk_builder.CIPD_SYSROOT_INSTANCE, encoding="ascii")
+                elif kind in ("instance-link", "metadata-parent-link"):
+                    parent = manifest.parent.parent if kind == "instance-link" else manifest.parent
+                    saved = parent.with_name(parent.name + "-saved")
+                    parent.rename(saved)
+                    parent.symlink_to(saved, target_is_directory=True)
+                elif kind in ("manifest-link", "manifest-hardlink"):
+                    saved = manifest.with_name("saved-manifest")
+                    manifest.rename(saved)
+                    if kind == "manifest-link":
+                        manifest.symlink_to(saved)
+                    else:
+                        os.link(saved, manifest)
+                elif kind == "manifest-oversize":
+                    with manifest.open("wb") as stream:
+                        stream.truncate(sdk_builder.MAX_CIPD_MANIFEST_BYTES + 1)
+                elif kind == "manifest-fifo":
+                    manifest.unlink()
+                    os.mkfifo(manifest)
+                elif kind == "manifest-duplicate":
+                    manifest.write_bytes(b'{"files":[],"files":[]}')
+                elif kind == "manifest-constant":
+                    manifest.write_bytes(b'{"files":NaN}')
+                elif kind == "manifest-package":
+                    value = json.loads(manifest.read_bytes())
+                    value["package_name"] = "foreign/package"
+                    manifest.write_text(json.dumps(value), encoding="ascii")
+                elif kind == "duplicate-probe":
+                    value = json.loads(manifest.read_bytes())
+                    value["files"].append(value["files"][0])
+                    manifest.write_text(json.dumps(value), encoding="ascii")
+                elif kind == "ambiguous":
+                    self.manifest_fixture(slot="8")
+                _, rows = self.diagnostics()
+                evidence = next(row for label, row in rows if label == "manifest")
+                self.assertIn("unavailable", evidence)
+                self.assertNotIn("sha256", evidence)
+        self.assert_scratch_removed()
+
+    def test_manifest_slot_parent_symlinks_and_large_directory_are_not_walked(self):
+        slot, _ = self.manifest_fixture()
+        outside = self.root / "outside-slots"
+        outside.mkdir()
+        packages = slot.parent
+        packages.rename(outside / "pkgs")
+        packages.symlink_to(outside / "pkgs", target_is_directory=True)
+        _, rows = self.diagnostics()
+        self.assertIn("unavailable", next(row for label, row in rows if label == "manifest"))
+        packages.unlink()
+        packages.mkdir()
+        for index in range(sdk_builder.MAX_CIPD_SLOTS + 1):
+            (packages / f"ignored-{index}").mkdir()
+        with mock.patch.object(Path, "rglob", side_effect=AssertionError("no recursive walk")):
+            text, rows = self.diagnostics()
+        evidence = next(row for label, row in rows if label == "manifest")
+        self.assertIn("slot count exceeds bound", evidence["unavailable"])
+        self.assertLess(len(text), 32768)
+        self.assert_scratch_removed()
+
+    def test_manifest_control_text_is_clipped_escaped_and_never_used_as_path(self):
+        marker = "\n\r\x1b\u202e::error::manifest"
+        _, manifest = self.manifest_fixture(files=[
+            {"name": name, "size": 0, "symlink": marker * 500, "hash": marker * 500}
+            for name in sdk_builder.CIPD_GL_PATHS
+        ])
+        original_open = sdk_builder.os.open
+
+        def open_fixed(path, *args, **kwargs):
+            self.assertNotIn(marker, str(path))
+            return original_open(path, *args, **kwargs)
+
+        with mock.patch.object(sdk_builder.os, "open", side_effect=open_fixed):
+            text, rows = self.diagnostics()
+        self.assertTrue(any(label == "manifest" for label, row in rows))
+        self.assertNotIn("\r", text)
+        self.assertNotIn("\x1b", text)
+        self.assertNotIn("\u202e", text)
+        self.assertLess(max(map(len, text.splitlines())), 4096)
+        self.assertLess(len(text), 32768)
+        self.assertTrue(manifest.is_file())
         self.assert_scratch_removed()
 
     def test_checkout_inside_source_is_rejected_before_scratch_or_subprocess(self):
@@ -767,14 +1149,18 @@ class SdkCipdIntegrityTests(unittest.TestCase):
             "package": row["package"], "instance_id": row["instanceId"],
         }} for row in rows] for directory, rows in self.expected.items()}
         original_read = sdk_builder.read_json
-        for returncode in (5, 0):
-            with self.subTest(returncode=returncode):
-                container_root = self.root / f"container-{returncode}"
+        scenarios = ((5, b'{"result":null}', "healthy"),
+                     (0, b'{"result":null}', "bad-rc"),
+                     (5, b'{"result":{"sdk/test":{}}}', "actions"),
+                     (0, b'{"result":{"../untrusted":{}}}', "diagnostic-error"))
+        for returncode, payload, scenario in scenarios:
+            with self.subTest(scenario=scenario):
+                container_root = self.root / f"container-{scenario}"
                 container_root.mkdir()
                 args = sdk_builder.argparse.Namespace(
                     work_dir=container_root, output_dir=self.root / "output", abi="arm64-v8a")
                 events = []
-                finish = self.checker_output(returncode=returncode)
+                finish = self.checker_output(returncode=returncode, payload=payload)
 
                 def command(argv, cwd, *, capture=False):
                     if argv == ["git", "rev-parse", "HEAD:DEPS"]:
@@ -810,13 +1196,18 @@ class SdkCipdIntegrityTests(unittest.TestCase):
                         mock.patch.object(sdk_builder, "verify_declared_git_dependencies"), \
                         mock.patch.object(sdk_builder, "read_json", side_effect=read), \
                         mock.patch.object(sdk_builder, "command", side_effect=command), \
+                        mock.patch.object(sdk_builder, "_cipd_manifest_diagnostics",
+                                          side_effect=RuntimeError("diagnostic capture broke")
+                                          if scenario == "diagnostic-error" else None,
+                                          return_value={"unavailable": "fixture"}), \
                         redirect_stdout(io.StringIO()):
-                    error = RuntimeError if returncode == 5 else sdk_builder.BuildError
-                    diagnostic = "stop-at-hooks" if returncode == 5 else "healthy exit 5"
+                    error = RuntimeError if scenario == "healthy" else sdk_builder.BuildError
+                    diagnostic = ("stop-at-hooks" if scenario == "healthy" else
+                                  "reports actions" if scenario == "actions" else "healthy exit 5")
                     with self.assertRaisesRegex(error, diagnostic):
                         sdk_builder.inside_container(args, lock, {})
                 self.assertEqual(events, ["sync", "installed", "integrity", "hooks"]
-                                 if returncode == 5 else ["sync", "installed", "integrity"])
+                                 if scenario == "healthy" else ["sync", "installed", "integrity"])
         self.assert_scratch_removed()
 
 

@@ -244,6 +244,236 @@ def verify_declared_git_dependencies(gclient: list[str], workspace: Path, resolv
         require(declared.get(path) == item, f"Git dependency does not match immutable DEPS: {path}")
 
 
+def _cipd_open_directory(root: Path | int, parts: tuple[str, ...] = ()) -> int:
+    """Anchor diagnostic reads without traversing any directory symlink."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    if isinstance(root, int):
+        current = os.dup(root)
+    else:
+        require(root.is_absolute(), "diagnostic root is not absolute")
+        current = os.open(root.anchor, flags)
+        parts = root.parts[1:] + parts
+    try:
+        for part in parts:
+            following = os.open(part, flags, dir_fd=current)
+            os.close(current)
+            current = following
+        return current
+    except Exception:
+        os.close(current)
+        raise
+
+
+def _cipd_stat_identity(info: os.stat_result) -> tuple:
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns,
+            info.st_ctime_ns, info.st_mode, info.st_nlink)
+
+
+def _cipd_read_json(directory: int, name: str, limit: int, *, started: int | None = None) -> tuple[object, dict]:
+    """Read bounded metadata through an already no-follow anchored directory."""
+    try:
+        before = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
+                "CIPD integrity output is not a single regular file")
+        require(started is None or before.st_mtime_ns >= started, "CIPD integrity output is stale")
+        require(before.st_size <= limit, "CIPD integrity output is not strict bounded JSON")
+        descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+        with os.fdopen(descriptor, "rb") as stream:
+            require(_cipd_stat_identity(before) == _cipd_stat_identity(os.fstat(stream.fileno())),
+                    "CIPD integrity output changed while reading")
+            data = stream.read(limit + 1)
+            after = os.fstat(stream.fileno())
+        require(_cipd_stat_identity(before) == _cipd_stat_identity(after)
+                == _cipd_stat_identity(os.stat(name, dir_fd=directory, follow_symlinks=False))
+                and len(data) == before.st_size,
+                "CIPD integrity output changed while reading")
+    except OSError as error:
+        raise BuildError("CIPD integrity output is missing or not a regular file") from error
+
+    def unique(pairs: list[tuple[str, object]]) -> dict:
+        result: dict = {}
+        for key, value in pairs:
+            require(key not in result, "duplicate CIPD integrity JSON key")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> None:
+        raise BuildError("nonstandard CIPD integrity JSON constant")
+
+    try:
+        require(len(data) <= limit, "CIPD integrity JSON exceeds bound")
+        response = json.loads(data.decode("utf-8"), object_pairs_hook=unique,
+                              parse_constant=invalid_constant)
+    except (ValueError, UnicodeError, RecursionError) as error:
+        raise BuildError("CIPD integrity output is not strict bounded JSON") from error
+    return response, {"bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def _cipd_check_json(scratch: Path, started: int) -> tuple[object, dict]:
+    directory = _cipd_open_directory(scratch)
+    try:
+        return _cipd_read_json(directory, "check.json", MAX_INTEGRITY_JSON_BYTES, started=started)
+    finally:
+        os.close(directory)
+
+
+CIPD_SYSROOT = ("sdk", "buildtools", "sysroot", "linux")
+CIPD_SYSROOT_PACKAGE = "fuchsia/third_party/sysroot/linux"
+CIPD_SYSROOT_INSTANCE = "dCkoVcYlgGIP_pmR61ZMIrSDgdrV81BtxcPeTRuyqlUC"
+MAX_CIPD_MANIFEST_BYTES = 16 * 1024**2
+MAX_CIPD_SLOTS = 128
+CIPD_GL_PATHS = tuple(f"usr/lib/{abi}/libGL.so" for abi in (
+    "aarch64-linux-gnu", "arm-linux-gnueabihf", "i386-linux-gnu", "x86_64-linux-gnu",
+))
+
+
+def _cipd_link_chain(sysroot: int, relative: str) -> dict:
+    """Read link metadata only; reject absolute, escaping and symlinked parents."""
+    chain: list[dict] = []
+    seen = set()
+    try:
+        for _ in range(8):
+            require(relative not in seen, "link cycle")
+            seen.add(relative)
+            parts = relative.split("/")
+            parent = _cipd_open_directory(sysroot, tuple(parts[:-1]))
+            try:
+                info = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
+                row = {"path": relative[:512], "mode": info.st_mode,
+                       "bytes": info.st_size, "links": info.st_nlink,
+                       "device": info.st_dev, "inode": info.st_ino, "mtimeNs": info.st_mtime_ns}
+                chain.append(row)
+                if not stat.S_ISLNK(info.st_mode):
+                    require(stat.S_ISREG(info.st_mode), "target is not a regular file or link")
+                    return {"chain": chain}
+                target = os.readlink(parts[-1], dir_fd=parent)
+                row["readlink"] = target[:512]
+                row["readlinkTruncated"] = len(target) > 512
+                require(_cipd_stat_identity(info) == _cipd_stat_identity(
+                    os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)), "link changed while reading")
+            finally:
+                os.close(parent)
+            require(re.fullmatch(r"[A-Za-z0-9_+./-]{1,1024}", target) is not None
+                    and not target.startswith("/"), "unsafe or absolute link target")
+            require(target.split("/")[-1] not in ("", ".", ".."),
+                    "directory-required link target is unsupported")
+            normalized = parts[:-1]
+            entered = False
+            for part in target.split("/"):
+                if part == "..":
+                    require(normalized, "link target escapes sysroot")
+                    require(not entered, "unresolved dot-dot link target")
+                    normalized.pop()
+                elif part not in ("", "."):
+                    normalized.append(part)
+                    entered = True
+            require(0 < len(normalized) <= 64, "link target path exceeds bound")
+            relative = "/".join(normalized)
+            require(len(relative) <= 1024, "link target path exceeds bound")
+        raise BuildError("link chain exceeds 8 hops")
+    except (OSError, ValueError) as error:
+        return {"chain": chain, "unavailable": str(error)[:256]}
+
+
+def _cipd_manifest_diagnostics(checkout: Path) -> dict:
+    # Pinned LUCI 3a05b943 deployer.go:49-73,812-838,1031-1056,
+    # 1135-1145; pkg/manifest.go:26-103. Slots are numeric allocations,
+    # not package digests. Never traverse _current or an action-supplied path.
+    packages = slot = manifest_directory = None
+    try:
+        packages = _cipd_open_directory(checkout, (".cipd", "pkgs"))
+        matches = []
+        with os.scandir(packages) as entries:
+            for count, entry in enumerate(entries, 1):
+                require(count <= MAX_CIPD_SLOTS, "deployed slot count exceeds bound")
+                if re.fullmatch(r"[0-9]{1,10}", entry.name) is None:
+                    continue
+                candidate = _cipd_open_directory(packages, (entry.name,))
+                try:
+                    description, _ = _cipd_read_json(candidate, "description.json", 4096)
+                    if description == {"subdir": "/".join(CIPD_SYSROOT), "package_name": CIPD_SYSROOT_PACKAGE}:
+                        matches.append(entry.name)
+                finally:
+                    os.close(candidate)
+        require(len(matches) == 1, "deployed sysroot slot missing or ambiguous")
+        slot = _cipd_open_directory(packages, (matches[0],))
+        before = os.stat("_current", dir_fd=slot, follow_symlinks=False)
+        require(stat.S_ISLNK(before.st_mode)
+                and os.readlink("_current", dir_fd=slot) == CIPD_SYSROOT_INSTANCE,
+                "deployed current instance differs or is not a link")
+        require(_cipd_stat_identity(before) == _cipd_stat_identity(
+            os.stat("_current", dir_fd=slot, follow_symlinks=False)), "deployed current link changed")
+        manifest_directory = _cipd_open_directory(slot, (CIPD_SYSROOT_INSTANCE, ".cipdpkg"))
+        manifest, facts = _cipd_read_json(manifest_directory, "manifest.json", MAX_CIPD_MANIFEST_BYTES)
+        require(isinstance(manifest, dict) and manifest.get("format_version") in ("1", "1.1")
+                and manifest.get("package_name") == CIPD_SYSROOT_PACKAGE,
+                "deployed manifest identity or format differs")
+        files = manifest.get("files")
+        require(isinstance(files, list) and len(files) <= MAX_FILES, "deployed manifest file count exceeds bound")
+        rows = {}
+        for item in files:
+            require(isinstance(item, dict), "deployed manifest file row is invalid")
+            name = item.get("name")
+            if name in CIPD_GL_PATHS:
+                require(name not in rows, "deployed manifest probe row repeats")
+                row = {"name": name}
+                for field in ("size", "symlink", "hash", "executable", "writable"):
+                    if field in item:
+                        value = item[field]
+                        require(type(value) in (str, int, bool), "deployed manifest probe field is invalid")
+                        row[field] = value[:256] if isinstance(value, str) else value
+                rows[name] = row
+        return {**facts, "formatVersion": manifest["format_version"],
+                "rows": [rows.get(name, {"name": name, "unavailable": "manifest row absent"})
+                         for name in CIPD_GL_PATHS],
+                "qualification": "local deployed metadata only; package bodies and original ZIP not verified"}
+    except (OSError, ValueError, UnicodeError, RecursionError) as error:
+        return {"unavailable": str(error)[:256]}
+    finally:
+        for descriptor in (manifest_directory, slot, packages):
+            if descriptor is not None:
+                os.close(descriptor)
+
+
+def _cipd_diagnostic_line(label: str, record: dict) -> None:
+    # Only fixed labels reach this sink. Seven records at most, each < 4096
+    # ASCII bytes including its prefix: total diagnostic output stays < 32 KiB.
+    payload = json.dumps(record, ensure_ascii=True, separators=(",", ":"))
+    if len(payload) > 3900:
+        payload = json.dumps({"truncated": True, "json": payload[:1800]}, ensure_ascii=True)
+    print("sdk-build: CIPD " + label + " diagnostic " + payload, flush=True)
+
+
+def _cipd_integrity_diagnostics(checkout: Path, returncode: object, response: object,
+                                facts: dict, output_error: Exception | None) -> None:
+    """Best-effort, read-only evidence. Its caller always preserves the gate error."""
+    summary = json.dumps(response, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+    record = {
+        "returncode": returncode if type(returncode) is int else None,
+        "checkJson": facts if output_error is None else {"unavailable": str(output_error)[:256]},
+        "actions": {"json": summary[:1536], "truncated": len(summary) > 1536}
+        if output_error is None else {"unavailable": "no safe fresh strict JSON"},
+    }
+    if type(returncode) is not int:
+        record["returncodeUnavailable"] = "checker did not supply an integer"
+    _cipd_diagnostic_line("integrity", record)
+    try:
+        sysroot = _cipd_open_directory(checkout, CIPD_SYSROOT)
+    except OSError:
+        sysroot = None
+    try:
+        for relative in CIPD_GL_PATHS:
+            evidence = (_cipd_link_chain(sysroot, relative) if sysroot is not None
+                        else {"unavailable": "sysroot missing, unsafe or symlinked"})
+            _cipd_diagnostic_line("sysroot", {"path": relative, **evidence})
+    finally:
+        if sysroot is not None:
+            os.close(sysroot)
+    _cipd_diagnostic_line("manifest", _cipd_manifest_diagnostics(checkout))
+    # The pinned client's default per-operation ZIP cache is self-destructing.
+    _cipd_diagnostic_line("archive", {"unavailable": "no confirmed retained original ZIP location"})
+
+
 def verify_cipd_integrity(client: Path, workspace: Path, expected: dict) -> None:
     """Check the exact copy-mode deployment without applying CIPD actions."""
     require(isinstance(expected, dict) and expected, "CIPD integrity inventory is absent")
@@ -299,29 +529,36 @@ def verify_cipd_integrity(client: Path, workspace: Path, expected: dict) -> None
         print("sdk-build: " + json.dumps(argv), flush=True)
         started = time.time_ns()
         completed = subprocess.run(argv, cwd=checkout, check=False, text=True, stdin=subprocess.DEVNULL)
-        # This pinned CLI returns 5 only for no actions. Zero means pending
-        # actions OR a fatal error, and even 5 can mask a JSON-output error.
-        require(type(completed.returncode) is int and completed.returncode == 5,
-                "CIPD integrity checker did not return healthy exit 5")
-        require(result_file.is_file() and not result_file.is_symlink(),
-                "CIPD integrity output is missing or not a regular file")
-        before = result_file.stat()
-        require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1,
-                "CIPD integrity output is not a single regular file")
-        require(before.st_mtime_ns >= started, "CIPD integrity output is stale")
+        # Read fresh evidence even on failure, before the private scratch is
+        # removed. It never makes a non-5 exit or a nonempty result acceptable.
+        response, facts, output_error = None, {}, None
         try:
-            response = read_json(result_file, limit=MAX_INTEGRITY_JSON_BYTES)
-        except (OSError, ValueError, UnicodeError, RecursionError) as error:
-            raise BuildError("CIPD integrity output is not strict bounded JSON") from error
-        after = result_file.lstat()
-        require((before.st_ino, before.st_size, before.st_mtime_ns, before.st_mode, before.st_nlink)
-                == (after.st_ino, after.st_size, after.st_mtime_ns, after.st_mode, after.st_nlink),
-                "CIPD integrity output changed while reading")
-        require(isinstance(response, dict) and set(response) <= {"result"},
-                "CIPD integrity output contains errors or unknown fields")
-        result = response.get("result")
-        require(result is None or (isinstance(result, dict) and not result),
-                "CIPD integrity check reports actions or an invalid result")
+            response, facts = _cipd_check_json(scratch, started)
+        except Exception as error:
+            output_error = (error if isinstance(error, BuildError) else
+                            BuildError("CIPD integrity output is not strict bounded JSON"))
+        try:
+            # This pinned CLI returns 5 only for no actions. Zero means pending
+            # actions OR a fatal error, and even 5 can mask a JSON-output error.
+            require(type(completed.returncode) is int and completed.returncode == 5,
+                    "CIPD integrity checker did not return healthy exit 5")
+            if output_error is not None:
+                raise output_error
+            require(isinstance(response, dict) and set(response) <= {"result"},
+                    "CIPD integrity output contains errors or unknown fields")
+            result = response.get("result")
+            require(result is None or (isinstance(result, dict) and not result),
+                    "CIPD integrity check reports actions or an invalid result")
+        except (OSError, ValueError, UnicodeError, RecursionError):
+            try:
+                _cipd_integrity_diagnostics(checkout, completed.returncode, response, facts, output_error)
+            except Exception:
+                try:
+                    print('sdk-build: CIPD integrity diagnostic {"unavailable":"diagnostic capture failed"}',
+                          flush=True)
+                except Exception:
+                    pass  # Even a broken log sink must not replace the gate error.
+            raise
 
 
 def installed_dependencies(client: Path, workspace: Path, resolved: dict, name: str) -> dict:
