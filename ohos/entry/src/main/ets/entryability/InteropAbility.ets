@@ -58,7 +58,8 @@ function receiverEnvelope(want: Want): ReceiverWantEnvelope | null {
         parameters.set(key, value as ReceiverParameterScalar);
       } else if (Array.isArray(value)) {
         const values: ReceiverParameterScalar[] = [];
-        for (const item of value) {
+        const items = value as Object[];
+        for (const item of items) {
           if (item !== null && typeof item !== 'string' && typeof item !== 'number' && typeof item !== 'boolean') return null;
           values.push(item as ReceiverParameterScalar);
         }

@@ -5,7 +5,7 @@ import systemDateTime from '@ohos.systemDateTime';
 import cryptoFramework from '@ohos.security.cryptoFramework';
 import {
   ReceiverArchiveEntry, ReceiverArtifact, ReceiverExecutionContext, ReceiverFile, ReceiverFiniteInput, ReceiverGrantCreated,
-  ReceiverGrantPorts, ReceiverGrantRecord, ReceiverIdentity, ReceiverPorts, ReceiverPreparationControl,
+  ReceiverGrantPorts, ReceiverGrantRecord, ReceiverIdentity, ReceiverParameterValue, ReceiverPorts, ReceiverPreparationControl,
   ReceiverProjectStage, ReceiverReply, ReceiverRequest, ReceiverRuntimeBinding, ReceiverRuntimeHandle,
   decodeReceiverCapabilities, validateRelativePath,
 } from './shared/core/index';
@@ -78,10 +78,10 @@ export function sha256Bytes(bytes: Uint8Array): string {
 
 async function replyToStudio(context: common.UIAbilityContext, reply: ReceiverReply): Promise<void> {
   const parameters: Record<string, Object> = {};
-  for (const [key, value] of reply.parameters) {
+  reply.parameters.forEach((value: ReceiverParameterValue, key: string): void => {
     if (value === null) throw new Error('invalid_reply');
     parameters[key] = value;
-  }
+  });
   await context.startAbility({ bundleName: 'com.azurekiln.qflistudio', abilityName: 'InteropBridgeAbility',
     action: STUDIO_BRIDGE_ACTION, parameters });
 }

@@ -38,10 +38,12 @@ export class JsonReceiverBridge {
       args.set('bytes', bytes);
       const raw = await this.invoke('inspectArchive', args);
       ensurePreparing(control);
-      if (!Array.isArray(raw) || raw.length > 64) throw new Error('payload_integrity');
+      if (!Array.isArray(raw)) throw new Error('payload_integrity');
+      const values = raw as Object[];
+      if (values.length > 64) throw new Error('payload_integrity');
       const files: ReceiverArchiveEntry[] = [];
       let size = 0;
-      for (const value of raw) {
+      for (const value of values) {
         if (!(value instanceof Map)) throw new Error('payload_integrity');
         const item = value as Map<string, Object>;
         const path = item.get('path');
