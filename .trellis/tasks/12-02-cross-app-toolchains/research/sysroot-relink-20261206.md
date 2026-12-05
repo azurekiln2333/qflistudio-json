@@ -162,6 +162,38 @@ its first Gradle attempt and logged no retry line. The run therefore proves the
 change is non-breaking. It does not exercise attempts 4 and 5, so the wider
 budget stays covered only by the unit regressions.
 
+## Archive side re-verified across runs
+
+The archive half of the comparison comes from a different run than the
+installed observations. Both halves were re-checked through the GitHub API and
+logs on 2026-12-06.
+
+| Field | Value |
+| --- | --- |
+| Workflow | `.github/workflows/cipd-sysroot-evidence.yml` |
+| Run | `47510607460`, attempt `1`, `pull_request` |
+| Head SHA | `1c4d28ec053ebbac7379f7641cc55896be4cab2d` |
+| Job | `145644758413`, `Authenticate the pinned sysroot archive and inspect link entries`, success |
+| Window | `2026-12-05T10:41:21Z` to `2026-12-05T10:41:32Z` |
+| Reported source | `5f63502d3a9e4119f84e62086a8f38ef971075d4` |
+
+The emitted record names `instance_id` `dCkoVcYlgGIP_pmR61ZMIrSDgdrV81BtxcPeTRuyqlUC`
+and `expected_sha256`
+`74292855c62580620ffe9991eb564c22b48381dad5f3506dc5c3de4d1bb2aa55`, then reports
+`archive.bytes` `186388923` and the same digest as `archive.sha256`. The four
+`fixed_entries` rows each carry `entry_type` `symlink`, the raw target hex
+`6c6962474c2e736f2e312e322e30`, and `sibling_present` `false`.
+
+The record also states its own limits as false: `all_member_bodies_verified`,
+`installed_content_verified`, `all_21_packages_verified`,
+`compiler_usability_verified` and `cipd_gate_acceptance`. Those flags match the
+limits below and are not reinterpreted here.
+
+The `source.sha` value is the PR merge-commit checkout, not the PR head. It is
+therefore not comparable with the `6a54462` head above. The archive result
+remains bound to run `47510607460` attempt `1` alone, and the cross-run
+separation in the previous section stands.
+
 ## Execution boundary
 
 All facts above come from `gh` log reads of hosted jobs and from committed
