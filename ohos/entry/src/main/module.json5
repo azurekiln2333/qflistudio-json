@@ -37,6 +37,24 @@
             ]
           }
         ]
+      },
+      {
+        "name": "InteropAbility",
+        "srcEntry": "./ets/entryability/InteropAbility.ets",
+        "description": "$string:EntryAbility_desc",
+        "icon": "$media:icon",
+        "label": "$string:EntryAbility_label",
+        "startWindowIcon": "$media:icon",
+        "startWindowBackground": "$color:start_window_background",
+        "launchType": "singleton",
+        "exported": true,
+        "skills": [
+          {
+            "actions": [
+              "action.system.qfli.interop.request"
+            ]
+          }
+        ]
       }
     ],
     "requestPermissions": [
@@ -44,7 +62,7 @@
         "name": "ohos.permission.READ_PASTEBOARD",
         "reason": "$string:pasteboard_reason",
         "usedScene": {
-          "abilities": ["EntryAbility"],
+          "abilities": ["EntryAbility", "InteropAbility"],
           "when": "inuse"
         }
       },

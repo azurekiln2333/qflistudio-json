@@ -299,6 +299,31 @@ jobs:
           flutter-commit: ${{ env.OHOS_FLUTTER_COMMIT }}
           flutter-mode: ohos
           core-ref: ${{ env.CORE_REF }}
+      - name: Generate and check canonical OHOS toolchain capabilities
+        working-directory: qflistudio
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$QFLI_CORE_COMMIT" = 97cad7ed134f6f9f3f1dae00a1a4a51586b4a524
+          packages="$PWD/.dart_tool/package_config.json"
+          input="$PWD/toolchain/capabilities.json"
+          output="$PWD/ohos/entry/src/main/resources/rawfile/toolchain-capabilities.json"
+          digest="$RUNNER_TEMP/json-ohos-toolchain-capabilities.sha256"
+          core="$GITHUB_WORKSPACE/qflistudio-core"
+          dart="$QFLI_FLUTTER_ROOT/bin/cache/dart-sdk/bin/dart"
+          test -x "$dart"
+          test -f "$packages"
+          cd "$core"
+          args=(
+            "--packages=$packages" "$core/tool/interop/canonicalize_capabilities.dart"
+            --input "$input" --output "$output" --digest-output "$digest"
+          )
+          "$dart" "${args[@]}"
+          "$dart" "${args[@]}" --check
+          cmp "$input" "$output"
+          capability_sha="$(cat "$digest")"
+          printf '%s  %s\n' "$capability_sha" "$output" | sha256sum --check
+          printf 'OHOS toolchain capability SHA-256: `%s`\n' "$capability_sha" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Synchronize and verify the pinned Core receiver source
         working-directory: qflistudio
         shell: bash
